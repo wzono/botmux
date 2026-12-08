@@ -2516,7 +2516,21 @@ const HOOK_ENVELOPE_MAX_CHARS = 8000;
 
 function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
   const selected = blocks.filter(block => keys.has(block.key));
-  const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
+  // `responseStyle` is the local adaptive-response contract: an optional
+  // enhancement that must never cost the turn its sidecar. When the fixed core
+  // plus that block no longer fits, drop the style block (this opening simply
+  // carries no contract) instead of letting the caller fall back to the inline
+  // `<user_message>` envelope. The upstream semantic is preserved for the core
+  // itself: a core that does not fit even without the style block still returns
+  // over budget and the caller falls back inline.
+  const fixed = selected
+    .filter(block => block.key !== 'relatedTopics' && block.key !== 'responseStyle')
+    .map(block => block.text)
+    .join('\n\n');
+  const style = selected.find(block => block.key === 'responseStyle')?.text;
+  const core = style && fixed.length + 2 + style.length > HOOK_ENVELOPE_MAX_CHARS
+    ? fixed
+    : [fixed, style].filter(Boolean).join('\n\n');
   const related = selected.find(block => block.key === 'relatedTopics')?.text;
   if (!related) return core;
   const available = HOOK_ENVELOPE_MAX_CHARS - core.length - (core ? 2 : 0);
