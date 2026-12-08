@@ -212,7 +212,25 @@ describe('related topic prompt integration', () => {
     expect(envelope!.length).toBeLessThanOrEqual(8000);
     expect(envelope!.length).toBeGreaterThan(7600);
     expect((envelope!.match(/<mention /g) ?? []).length).toBe(70);
+    expect(envelope).not.toContain('<botmux_response_style>');
     expect(result.content).not.toContain('<user_message>');
+  });
+
+  it('preserves related topics ahead of optional response style when their budgets collide', () => {
+    const mentions = Array.from({ length: 65 }, (_, index) => ({
+      name: `Collaborator_${index}_${'x'.repeat(30)}`, openId: `ou_${String(index).padStart(32, '0')}`,
+    }));
+    const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) =>
+      summary(`om_priority_${i}`, `s_priority_${i}`, `priority topic ${i}`)));
+    const result = buildNewTopicCliInput('work-priority', SESSION_ID, 'claude-code', undefined,
+      undefined, mentions, undefined, undefined, { name: 'Bot', openId: 'ou_bot' }, undefined, undefined,
+      openingArgs(related));
+    const envelope = claimPromptContext(SESSION_ID, TURN_ID, fingerprintPromptText(result.content), prefixOf(result.content));
+    expect(envelope).toBeDefined();
+    expect(envelope!.length).toBeLessThanOrEqual(8000);
+    expect(envelope).toContain('<related_topics');
+    expect(envelope).toContain('priority topic 0');
+    expect(envelope).not.toContain('<botmux_response_style>');
   });
 
   it('uses the live session watermark in the production builder, including a later tag change', () => {

@@ -587,6 +587,11 @@ describe('summarizeUserText', () => {
     expect(summarizeUserText(bare)).toBe('继续看一下这个 PR');
   });
 
+  it('bare 续轮追加的自适应回复规则不进人工预览', () => {
+    const bare = '继续看一下这个 PR\n\n<botmux_response_style>内部回复结构规则</botmux_response_style>';
+    expect(summarizeUserText(bare)).toBe('继续看一下这个 PR');
+  });
+
   it('hook 模式无 <user_message> 外壳时剥掉开场与尾部 BotMux 上下文块体，且保留内联 <user_message> 内的用户原话', () => {
     const hookOpening = [
       '<role context="group">On-call assistant role</role>',

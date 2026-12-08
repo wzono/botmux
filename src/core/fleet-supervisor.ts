@@ -300,6 +300,18 @@ export class FleetSupervisor {
     this.now = opts.now ?? Date.now;
   }
 
+  private cancelStaggeredStart(name: string): void {
+    const timer = this.startStaggerTimers.get(name);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.startStaggerTimers.delete(name);
+  }
+
+  private cancelAllStaggeredStarts(): void {
+    for (const timer of this.startStaggerTimers.values()) clearTimeout(timer);
+    this.startStaggerTimers.clear();
+  }
+
   private resolveExternalSpec(spec: FleetBotSpec): FleetBotSpec {
     if (!spec.external?.runtime) return spec;
     if (!this.opts.resolveExternalSpec) throw new Error(`fleet: external runtime resolver required:${spec.name}`);
@@ -349,6 +361,9 @@ export class FleetSupervisor {
       }
       specByName.set(spec.name, spec);
     }
+    // A repeated reconcile supersedes every not-yet-fired cold-start decision.
+    // Cancel before replacing knownSpecs so no callback can launch an old spec.
+    this.cancelAllStaggeredStarts();
     // Remember the spec set so queued start-bot/stop-bot can resolve name→spec.
     this.knownSpecs.clear();
     for (const b of specByName.values()) this.knownSpecs.set(b.name, b);
@@ -434,7 +449,10 @@ export class FleetSupervisor {
         if (!spec) return;
         if (index === 0) { this.startOneBot(spec); return; }
         const timer = setTimeout(() => {
+          if (this.startStaggerTimers.get(name) !== timer) return;
           this.startStaggerTimers.delete(name);
+          // The member may have been removed/replaced after this timer was made.
+          if (this.knownSpecs.get(name) !== spec || this.stopping) return;
           this.startOneBot(spec);
         }, index * START_STAGGER_MS);
         this.startStaggerTimers.set(name, timer);
@@ -574,6 +592,7 @@ export class FleetSupervisor {
   startOneBot(spec: FleetBotSpec): void {
     if (this.stopping) return;
     spec = this.resolveDaemonSpec(spec);
+    this.cancelStaggeredStart(spec.name);
     const occupant = this.knownSpecs.get(spec.name);
     if (occupant && occupant.appId !== spec.appId
       && (this.children.has(spec.name) || this.restartTimers.has(spec.name))) {
@@ -637,6 +656,7 @@ export class FleetSupervisor {
    *  is not treated as a crash, then SIGTERM→(kill_timeout)→SIGKILL. Resolves when
    *  the child is gone. A no-op (marks stopped in state) if nothing is live. */
   async stopOneBot(name: string): Promise<void> {
+    this.cancelStaggeredStart(name);
     const timer = this.restartTimers.get(name);
     if (timer) { clearTimeout(timer); this.restartTimers.delete(name); }
     const child = this.children.get(name);
@@ -1302,8 +1322,7 @@ export class FleetSupervisor {
     for (const t of this.restartTimers.values()) clearTimeout(t);
     this.restartTimers.clear();
     // A staggered cold start that has not fired yet must not spawn after the stop.
-    for (const t of this.startStaggerTimers.values()) clearTimeout(t);
-    this.startStaggerTimers.clear();
+    this.cancelAllStaggeredStarts();
     const pending = [...this.children.entries()];
     // A failed admission owns the child handle but never the durable name.
     // Waiting for that child must not mark a live successor's row as stopped.
