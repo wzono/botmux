@@ -832,8 +832,10 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toContain('<sender ');
   });
 
-  it('无 whiteboard/sender/mentions/availableBots（envelope 为空）且有 turnId：去 <user_message> 外壳、不写 sidecar、保留 trustedCaller', () => {
+  it('无 whiteboard/sender/mentions/availableBots 时：全局回复规则进入 sidecar，PTY 只留正文并保留 trustedCaller', () => {
     const trustedCaller = { openId: 'ou_sched', isBot: false };
+    // 全局回复规则本身是稳定的 Botmux-owned envelope；即使没有其它 envelope，
+    // hook 模式仍写 sidecar，让 PTY 文本从用户正文开始，避免提交指纹共享规则前缀。
     const result = buildNewTopicCliInput(
       '帮我修个 bug', SESSION_ID, 'claude-code', undefined,
       undefined, undefined, undefined, undefined,
@@ -845,7 +847,7 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(result.content).toBe('帮我修个 bug');
     expect(result.content).not.toContain('<user_message>');
     expect(result.trustedCaller).toEqual(trustedCaller);
-    expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toBeUndefined();
+    expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toContain('<botmux_response_style>');
   });
 
   it('opening envelope 超过 8000 字符上限：无损回退 inline', () => {

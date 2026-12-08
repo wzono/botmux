@@ -42,6 +42,7 @@ export const BOTMUX_ENVELOPE_TAGS: ReadonlySet<string> = new Set([
   'project_group_mode',
   'botmux_steward',
   'summary_memory',
+  'botmux_response_style',
   'botmux_reminder',
   'botmux_formatting',
   'whiteboard',
