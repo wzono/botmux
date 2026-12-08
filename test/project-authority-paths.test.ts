@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { join } from 'node:path';
-import { hostAuthorityPaths } from '../src/services/project-authority-paths.js';
+import { hostAuthorityPaths, oncallTraceLockDirectory } from '../src/services/project-authority-paths.js';
 import {
   buildCredentialIsolationRules, buildSeatbeltProfile,
 } from '../src/adapters/cli/read-isolation.js';
@@ -31,10 +31,14 @@ describe('project authority directory isolation', () => {
     'derives all authority under the exact configured data directory %s', dataDir => {
       expect(hostAuthorityPaths(dataDir)).toEqual([
         join(dataDir, '.dashboard-secret.project-attachments'),
+        join(dataDir, '.dashboard-secret.model-credential-health'),
+        join(dataDir, '.dashboard-secret.recovery-outcomes'),
+        join(dataDir, '.dashboard-secret.recovery-outcomes-events'),
         join(dataDir, '.dashboard-secret.project-source-grants'),
         join(dataDir, '.dashboard-secret.project-imports'),
         join(dataDir, '.dashboard-secret.dispatch-task-decisions'),
         join(dataDir, '.dashboard-secret.cross-chat-follow-thread'),
+        oncallTraceLockDirectory(dataDir),
         join(dataDir, 'session-turns'),
       ]);
     },

@@ -54,8 +54,11 @@
  */
 import type { DaemonSession } from './types.js';
 import { supportsNativeAutoCompactRuntime, type AutoCompactBlocker } from './auto-compact.js';
+import { isLocalCliCommand } from './passthrough-commands.js';
 import { KEEPALIVE_IN_FLIGHT_STALE_MS } from '../services/prompt-cache-policy.js';
 import type { PromptCacheKeepaliveRefusal } from './unattended-input-refusal.js';
+
+export { isLocalCliCommand };
 
 export interface IdleAutoCompactSetting {
   enabled: boolean;
@@ -112,20 +115,6 @@ export const IDLE_AUTO_COMPACT_DEFAULT_MINUTES = 55;
  *  delivered) is dropped: a much later busy period is not its request. */
 export const IDLE_AUTO_COMPACT_ARM_BUSY_GRACE_MS = 10 * 60_000;
 const BUSY_SCREEN_STATUSES: ReadonlySet<string> = new Set(['working', 'analyzing']);
-
-/** CLI slash commands answered locally with no model request: delivered as a
- *  passthrough turn, they must not arm a warm stretch. Anything else typed as a
- *  passthrough (/review, /compact, skills, …) does reach the model. */
-const LOCAL_CLI_COMMANDS: ReadonlySet<string> = new Set([
-  '/model', '/cost', '/context', '/usage', '/status', '/mcp', '/effort', '/fast',
-  '/plugin', '/plugins', '/diff', '/clear', '/new', '/config', '/help', '/memory',
-  '/permissions', '/approvals', '/doctor', '/agents', '/hooks', '/resume',
-  '/export', '/theme', '/vim', '/statusline', '/output-style',
-]);
-
-export function isLocalCliCommand(cmd: string): boolean {
-  return LOCAL_CLI_COMMANDS.has(cmd.trim().split(/\s+/)[0]!.toLowerCase());
-}
 export const IDLE_AUTO_COMPACT_MIN_MINUTES = 1;
 /** Must stay below the cache window so at least one sweep tick lands in it. */
 export const IDLE_AUTO_COMPACT_MAX_MINUTES = 59;
@@ -955,22 +944,43 @@ function postedNotice(p: IdleAutoCompactPendingNotice): IdleAutoCompactNotice {
 /** Forget the warm stretch, the arm and any in-flight marker when the live CLI
  *  is destroyed (worker suspend): the cold-resumed CLI has no warm cache, so
  *  nothing is timed until the next botmux turn. Returns true when the
- *  persisted setting changed (the caller saves the row). */
+ *  persisted setting changed (the caller saves the row).
+ *
+ *  `keepInFlight` is for the confirmed current-process `claude_exit` path when
+ *  a `/compact` claim is still unsettled: the claim itself and its turnId
+ *  settlement witnesses must survive so the compact's own terminal/refusal
+ *  receipt still settles it and attributes its notice. Only the stretch timing
+ *  bookkeeping (`idleSince`/`armed`/`retry`, the in-memory warm/arm mirrors
+ *  and the transcript clocks) is reset, so a newer turn's arm that overlapped
+ *  the crash cannot leak into the replacement process's boot busy→idle repaint.
+ *  The suspend path uses the default and drops the claim as well. */
 export function clearIdleAutoCompactStretch(
   ds: Pick<DaemonSession, 'session' | 'idleAutoCompactWarmSince' | 'idleAutoCompactArm'
     | 'idleAutoCompactBusyBeforeSettledTurnId' | 'idleAutoCompactLocalTurn' | 'idleAutoCompactCompletedTurnId'
     | 'idleAutoCompactDirectInputTurnId' | 'modelRequestSessionId' | 'lastModelRequestAt' | 'lastActivityRequestAt'>,
+  opts: { keepInFlight?: boolean } = {},
 ): boolean {
   ds.idleAutoCompactWarmSince = undefined;
   ds.idleAutoCompactArm = undefined;
   ds.modelRequestSessionId = undefined;
   ds.lastModelRequestAt = undefined;
   ds.lastActivityRequestAt = undefined;
-  ds.idleAutoCompactBusyBeforeSettledTurnId = undefined;
   ds.idleAutoCompactLocalTurn = undefined;
+  const setting = ds.session.idleAutoCompact;
+  if (opts.keepInFlight) {
+    // The unsettled claim and the three rollback-proof turnId witnesses are
+    // intentionally left for the compact's own receipt path.
+    if (!setting || (setting.idleSince === undefined && setting.armed === undefined && setting.retry === undefined)) {
+      return false;
+    }
+    delete setting.idleSince;
+    delete setting.armed;
+    delete setting.retry;
+    return true;
+  }
+  ds.idleAutoCompactBusyBeforeSettledTurnId = undefined;
   ds.idleAutoCompactCompletedTurnId = undefined;
   ds.idleAutoCompactDirectInputTurnId = undefined;
-  const setting = ds.session.idleAutoCompact;
   if (!setting || (setting.idleSince === undefined && !setting.inFlight && setting.armed === undefined && !setting.retry)) return false;
   delete setting.idleSince;
   delete setting.inFlight;

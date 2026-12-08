@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { externalEnvInheritance } from '../external-member-env.js';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +20,8 @@ import {
 } from './paths.js';
 import {
   getOrCreatePluginCardActionToken,
+  getOrCreatePluginImUserBridgeToken,
+  getOrCreatePluginSubstituteIntentToken,
   getOrCreatePluginWebhookToken,
 } from './card-actions/auth.js';
 import {
@@ -26,10 +29,19 @@ import {
   PLUGIN_CARD_ACTION_TOKEN_ENV,
 } from './card-actions/protocol.js';
 import { PLUGIN_COMMANDS_ENDPOINT_ENV } from './commands/protocol.js';
+import { PLUGIN_IM_USER_BRIDGE_TOKEN_ENV } from './im-user-bridge/protocol.js';
+import {
+  PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV,
+  PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV,
+} from './substitute-intent/protocol.js';
 import { PLUGIN_WEBHOOK_TOKEN_ENV } from './webhooks/protocol.js';
 import { loadPluginServiceDefinition, type PluginServiceDefinition } from './runtime.js';
-import { changePluginService, readPluginProcesses, type PluginProcessInfo } from './supervisor-client.js';
-import { ensurePluginServicePreload, pluginServiceName, type PluginServiceSpec } from './supervisor-store.js';
+import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
+import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
+import {
+  ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
+  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
+} from './supervisor-store.js';
 import { isStandaloneBinary } from '../self-spawn.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
 
@@ -110,12 +122,13 @@ export function resolveDeclaredServicePort(definition: PluginServiceDefinition):
   return parseValidTcpPort(definition.port) ?? parseValidTcpPort(definition.pm2.env?.PORT);
 }
 
-/** Card actions, Lark slash commands, and webhooks are host → plugin loopback
- * calls: they require a fixed port and receive the per-plugin bearer token. */
+/** Host → plugin loopback callbacks require a fixed port and a bearer token. */
 const hostCallbackContributions = (record: InstalledPluginRecord): boolean =>
   !!record.contributions?.cardActions
   || !!record.contributions?.commands
-  || !!record.contributions?.webhooks;
+  || !!record.contributions?.substituteIntent
+  || !!record.contributions?.webhooks
+  || !!record.contributions?.imUserBridge;
 
 const assertHostCallbackServicePort = (
   record: InstalledPluginRecord,
@@ -124,11 +137,11 @@ const assertHostCallbackServicePort = (
   const fixedPort = parseValidTcpPort(definition.port);
   if (!hostCallbackContributions(record)) return fixedPort;
   if (fixedPort === undefined) {
-    throw new Error(record.contributions?.cardActions
-      ? `plugin_card_actions_fixed_port_required:${record.id}`
-      : record.contributions?.commands
-        ? `plugin_commands_fixed_port_required:${record.id}`
-        : `plugin_webhooks_fixed_port_required:${record.id}`);
+    if (record.contributions?.cardActions) throw new Error(`plugin_card_actions_fixed_port_required:${record.id}`);
+    if (record.contributions?.commands) throw new Error(`plugin_commands_fixed_port_required:${record.id}`);
+    if (record.contributions?.webhooks) throw new Error(`plugin_webhooks_fixed_port_required:${record.id}`);
+    if (record.contributions?.imUserBridge) throw new Error(`plugin_im_user_bridge_fixed_port_required:${record.id}`);
+    throw new Error(`plugin_substitute_intent_fixed_port_required:${record.id}`);
   }
   return fixedPort;
 };
@@ -148,6 +161,9 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   // into public env / urls() or survive on non-HTTP services.
   delete env[PLUGIN_CARD_ACTION_TOKEN_ENV];
   delete env[PLUGIN_WEBHOOK_TOKEN_ENV];
+  delete env[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV];
+  delete env[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV];
+  delete env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV];
   if (process.env.SESSION_DATA_DIR?.trim()) {
     env.SESSION_DATA_DIR = dataDir;
   }
@@ -156,6 +172,9 @@ const publicDefinitionEnv = (record: InstalledPluginRecord, definition: PluginSe
   }
   if (record.contributions?.commands) {
     env[PLUGIN_COMMANDS_ENDPOINT_ENV] = record.contributions.commands.endpoint;
+  }
+  if (record.contributions?.substituteIntent) {
+    env[PLUGIN_SUBSTITUTE_INTENT_ENDPOINT_ENV] = record.contributions.substituteIntent.endpoint;
   }
   if (fixedPort !== undefined) env.PORT = String(fixedPort);
   return env;
@@ -173,6 +192,12 @@ const definitionEnv = (record: InstalledPluginRecord, definition: PluginServiceD
     : { ...env };
   if (record.contributions?.webhooks) {
     out[PLUGIN_WEBHOOK_TOKEN_ENV] = getOrCreatePluginWebhookToken(record.id);
+  }
+  if (record.contributions?.imUserBridge) {
+    out[PLUGIN_IM_USER_BRIDGE_TOKEN_ENV] = getOrCreatePluginImUserBridgeToken(record.id);
+  }
+  if (record.contributions?.substituteIntent) {
+    out[PLUGIN_SUBSTITUTE_INTENT_TOKEN_ENV] = getOrCreatePluginSubstituteIntentToken(record.id);
   }
   return out;
 };
@@ -228,6 +253,7 @@ function serviceConfigHash(
     cwd: definitionCwd(record, definition),
     args: definition.pm2.args ?? [],
     env: baseEnv,
+    ...(externalEnvInheritance(definition.pm2.envInheritance) === 'system' ? { envInheritance: 'system' } : {}),
     autorestart: definition.pm2.autorestart !== false,
     killTimeoutMs: definition.pm2.killTimeoutMs ?? null,
     watch: linked ? linkedWatchPath(record) : false,
@@ -243,6 +269,9 @@ export function resolvePluginServiceSpec(
   const script = definitionScript(record, definition);
   const javascript = ['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx'].includes(extname(script));
   const baseEnv = definitionEnv(record, definition);
+  const envInheritance = externalEnvInheritance(definition.pm2.envInheritance);
+  const standalone = isStandaloneBinary();
+  const hostBun = standalone || typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
   const env: Record<string, string> = {
     ...baseEnv,
     BOTMUX_PLUGIN_LINKED: linked ? '1' : '0',
@@ -252,7 +281,12 @@ export function resolvePluginServiceSpec(
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
-  if (javascript && isStandaloneBinary()) {
+  // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
+  // Direct executables are derived separately on every spawn below.
+  if (javascript && envInheritance === 'system' && hostBun) {
+    runtimeArgs.push('--no-env-file');
+  }
+  if (javascript && standalone) {
     env.BUN_BE_BUN = '1';
     runtimeArgs.push('--preload', ensurePluginServicePreload());
   }
@@ -262,18 +296,46 @@ export function resolvePluginServiceSpec(
   const killTimeoutMs = Number.isFinite(definition.pm2.killTimeoutMs)
     ? Math.max(0, Number(definition.pm2.killTimeoutMs))
     : undefined;
-  return {
+  const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
+  const runtime = !javascript && envInheritance === 'system'
+    ? {
+        resolveOnSpawn: 'shebang' as const,
+        pluginId: record.id,
+        script,
+        args: [...(definition.pm2.args ?? [])],
+        baseConfigHash,
+      }
+    : undefined;
+  const spec: PluginServiceSpec = {
     name: pluginServiceName(record.id), appId: '', botIndex: -1,
     logBaseName: record.id,
     external: {
       command: javascript ? process.execPath : script,
       args: [...runtimeArgs, ...(javascript ? [script] : []), ...(definition.pm2.args ?? [])],
       cwd: definitionCwd(record, definition), env,
+      ...(envInheritance === 'system' ? { envInheritance } : {}),
+      ...(runtime ? { runtime } : {}),
       autorestart: definition.pm2.autorestart !== false,
       ...(killTimeoutMs !== undefined ? { killTimeoutMs } : {}),
-      configHash: serviceConfigHash(record, definition, linked, baseEnv),
+      configHash: baseConfigHash,
     },
     ...(linked ? { watch: { path: linkedWatchPath(record), delayMs: watchDelayMs } } : {}),
+  };
+  if (!runtime) return spec;
+  const resolved = resolvePluginServiceRuntime(spec);
+  const persistedEnv = { ...resolved.external.env };
+  delete persistedEnv.BUN_BE_BUN;
+  return {
+    ...resolved,
+    external: {
+      ...resolved.external,
+      // A recovering legacy host ignores `runtime` but must not inherit the
+      // current script in its executable/argv. Only the new spawn-time resolver
+      // may turn this stable wire form back into a real launch.
+      command: PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND,
+      args: [],
+      env: persistedEnv,
+    },
   };
 }
 
@@ -502,28 +564,72 @@ export async function startPluginServices(
 
 export async function stopPluginServices(
   pluginIds?: readonly string[],
-  options: { autoOnly?: boolean } = {},
+  options: { autoOnly?: boolean; shutdownSupervisor?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
   return withPluginServiceLock(async () => {
+    const beforeShutdown = options.shutdownSupervisor ? (() => {
+      try { return readPluginProcesses(); } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // A dead result may have lost its process projection. Recovery below
+        // reconstructs it; corrupt rows and identity conflicts remain fatal.
+        if (message === 'plugin_supervisor_missing_process_state'
+          || message.startsWith('plugin_supervisor_missing_process:')) return [];
+        throw error;
+      }
+    })() : undefined;
+    const desired = options.shutdownSupervisor ? readPluginSupervisorDesired() : undefined;
+    const result = options.shutdownSupervisor ? readPluginSupervisorResult() : undefined;
+    const hostState = options.shutdownSupervisor ? readPluginSupervisorState() : undefined;
+    const unfinishedProcs = !!hostState?.procs.some(
+      proc => proc.pid > 1 || proc.status === 'online' || proc.status === 'launching',
+    );
+    const recoveryEvidence = result !== undefined
+      || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
+      || (hostState?.supervisorPid ?? 0) > 0
+      || unfinishedProcs;
+    const shutdownIncomplete = !!desired && (
+      Object.values(desired.services).some(item => item.running)
+      || existsSync(join(pluginSupervisorDir(), 'owner.lock'))
+      || (hostState?.supervisorPid ?? 0) > 0
+      || unfinishedProcs
+      || (result !== undefined && !hostState)
+    );
+    const atomicRecovery = shutdownIncomplete && !pluginSupervisorAlive(result)
+      && recoveryEvidence && !supervisorIdentityConflict(result);
+    if (atomicRecovery) {
+      // Cover running desired AND unfinished owner state BEFORE any per-member
+      // stopped shortcut or recovery launch. Even desired.running=false must
+      // not strand a live owner lock / supervisorPid / process projection.
+      await changeAllPluginServicesStopped();
+    }
     const reports: PluginServiceReport[] = [];
     for (const record of selectedRecords(pluginIds, options.autoOnly === true)) {
       try {
         const definition = await loadPluginServiceDefinition(record);
         if (!definition) continue;
         const name = pluginServiceName(record.id);
-        const before = findService(name);
+        const before = beforeShutdown?.find(item => item.name === name) ?? findService(name);
         if (!before) {
           const state = writeServiceState(record, definition, before);
           reports.push(reportFromState(record, 'not-running', state));
           continue;
         }
-        await changePluginService(record.id, 'stop');
+        if (!options.shutdownSupervisor || (!atomicRecovery && !isStoppedService(before))) {
+          await changePluginService(record.id, 'stop', undefined, { existingSupervisorOnly: options.shutdownSupervisor });
+        }
         const app = findService(name);
         const state = writeServiceState(record, definition, app);
         reports.push(reportFromState(record, isStoppedService(before) ? 'not-running' : 'stopped', state));
       } catch (err: any) {
         reports.push(reportFromState(record, 'failed', readPluginServiceState(record.id), err?.message ?? String(err)));
       }
+    }
+    if (options.shutdownSupervisor) {
+      const failures = reports.filter(report => report.action === 'failed');
+      if (failures.length > 0) {
+        throw new Error(`plugin_service_stop_failed:${failures.map(report => `${report.pluginId}:${report.warning}`).join(';')}`);
+      }
+      await shutdownPluginSupervisor();
     }
     return reports;
   });

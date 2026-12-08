@@ -175,7 +175,20 @@ export { stripCodeSpans, codeSpanRanges } from './markdown-code.js';
  * addressing (owner / oncall last-caller) is unchanged.
  */
 export function buildFooterAddressing(
-  s: { ownerOpenId?: string; lastCallerOpenId?: string; lastCallerIsBot?: boolean },
+  s: {
+    ownerOpenId?: string;
+    lastCallerOpenId?: string;
+    lastCallerIsBot?: boolean;
+    /**
+     * Session-recorded identity of the quoted message's sender. The online
+     * daemon detail projection carries `quoteTargetSenderIsBot` even when the
+     * local bot roster / cross-ref has not learned that open_id yet; when that
+     * sender is the same id as the footer caller, the recorded bot bit is
+     * authoritative and must keep the implicit footer from waking a bot.
+     */
+    quoteTargetSenderOpenId?: string;
+    quoteTargetSenderIsBot?: boolean;
+  },
   opts: {
     isOncall: boolean;
     isSubstitute?: boolean;
@@ -199,7 +212,12 @@ export function buildFooterAddressing(
   if (!opts.isOncall && !opts.isSubstitute) return { sendTo: ownerHuman, cc: [] };
 
   const caller = s.lastCallerOpenId ?? owner;
-  const callerIsBot = !!caller && (s.lastCallerIsBot === true || botIds.has(caller));
+  const quoteSenderMatchesCaller = !!caller && s.quoteTargetSenderOpenId === caller;
+  const callerIsBot = !!caller && (
+    s.lastCallerIsBot === true
+    || botIds.has(caller)
+    || (quoteSenderMatchesCaller && s.quoteTargetSenderIsBot === true)
+  );
 
   // Oncall + last caller is a bot (but this reply itself has no explicit bot
   // target) → fall back to the human owner rather than pinging the bot caller.
@@ -267,4 +285,25 @@ export function withoutDispatchDispatcherAddressing(opts: {
   return opts.mentionIds.filter(openId => !mentionedBotAppIds(
     [{ open_id: openId }], opts.entries, opts.crossRef, opts.selfAppId,
   ).includes(opts.dispatcherAppId));
+}
+
+/**
+ * 派单 Bot 在该话题里是否已有未关闭的 thread 会话
+ *
+ * 去掉对派单 Bot 的 @ 只为避免在子话题里另起一个没有上下文的会话。派单 Bot 已经在
+ * 话题内有会话时（例如主责后来换到话题内接手），@ 只会叫醒这个现有会话，而签名绑定
+ * 仍指向话题外的原会话，此时继续去掉 @ 会让话题内的会话收不到回复。
+ */
+export function dispatcherHasLiveSessionInTopic(opts: {
+  dispatcherAppId: string;
+  dispatchRoot: string;
+  sessions: Iterable<{ larkAppId?: string; rootMessageId?: string; scope?: 'thread' | 'chat'; status?: string }>;
+}): boolean {
+  for (const session of opts.sessions) {
+    if (session.larkAppId === opts.dispatcherAppId
+      && session.rootMessageId === opts.dispatchRoot
+      && (session.scope ?? 'thread') === 'thread'
+      && session.status !== 'closed') return true;
+  }
+  return false;
 }

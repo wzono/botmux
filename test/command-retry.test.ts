@@ -14,12 +14,21 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // ─── Mock external modules ──────────────────────────────────────────────────
 
-vi.mock('node:fs', () => ({
-  existsSync: vi.fn(() => true),
-  readFileSync: vi.fn(() => '{}'),
-  statSync: vi.fn(() => ({ isDirectory: () => true })),
-  writeFileSync: vi.fn(),
-}));
+// Spread the real module first: the import graph now reaches qoder-isolated-home
+// (via adapters/cli/read-isolation.js), which reads `node:fs` constants at
+// module eval. A factory returning only the four fakes would make Vitest throw
+// "No constants export is defined on the node:fs mock" at load. The four
+// methods this suite isolates keep their deterministic fakes.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: vi.fn(() => true),
+    readFileSync: vi.fn(() => '{}'),
+    statSync: vi.fn(() => ({ isDirectory: () => true })),
+    writeFileSync: vi.fn(),
+  };
+});
 
 vi.mock('../src/config.js', () => ({
   config: {
@@ -425,6 +434,18 @@ describe('/retry command', () => {
     expect(turnId).toEqual(expect.any(String));
     expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
     expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, expect.stringContaining('已重新提交'), undefined, LARK_APP_ID, 'msg_001');
+  });
+
+  it('preserves follow-up provenance when a dormant session cold-forks the retry', async () => {
+    const ds = makeDaemonSession({
+      session: makeSession({ lastFailedTurn: makeFailedTurn({ isFollowUp: true }) }),
+    });
+    await handleCommand('/retry', ROOT_ID, makeLarkMessage('/retry'), makeDeps(ds), LARK_APP_ID);
+
+    expect(forkWorker).toHaveBeenCalledTimes(1);
+    expect(forkWorker.mock.calls[0][1]).toMatchObject({
+      content: '<user-prompt>fix the flaky test</user-prompt>', isFollowUp: true,
+    });
   });
 
   it('takes the「本轮回顾」over from the previous turn', async () => {

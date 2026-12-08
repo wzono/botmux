@@ -1,7 +1,7 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { displayCliId, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
+import { botEffectiveSummary, displayCliId, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { normalizeOwnerGroupFollowConfig } from '../src/services/owner-group-follow-policy.js';
 import {
   BotAgentSection,
@@ -13,7 +13,13 @@ import {
   TriggerUserAuthSection,
   type BotDefaultsTab,
 } from '../src/dashboard/web/bot-defaults-page.js';
-import { isOnboardingSubmitDisabled, onboardingRetryMode } from '../src/dashboard/web/bot-onboarding.js';
+import {
+  isOnboardingSubmitDisabled,
+  onboardingRetryMode,
+  selectDefaultOnboardingCliId,
+} from '../src/dashboard/web/bot-onboarding.js';
+import { shouldShowZeroBotOnboardingBanner } from '../src/dashboard/web/overview-page.js';
+import { ui } from '../src/dashboard/web/ui.js';
 import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { filterDropdownOptions } from '../src/dashboard/web/dropdown-shared.js';
 import { CLI_ALIASES, rawCliExecutable } from '../src/adapters/cli/registry.js';
@@ -46,7 +52,7 @@ function stubAgentAuxiliaryReads(): void {
 }
 
 describe('bot defaults task tabs', () => {
-  it('renders five accessible categories and supports pointer selection', () => {
+  it('renders six accessible categories and supports pointer selection', () => {
     const onChange = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -57,11 +63,11 @@ describe('bot defaults task tabs', () => {
     });
 
     const tabs = renderer.root.findAllByProps({ role: 'tab' });
-    expect(tabs).toHaveLength(5);
+    expect(tabs).toHaveLength(6);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
 
-    act(() => tabs[2]!.props.onClick());
+    act(() => tabs[3]!.props.onClick());
     expect(onChange).toHaveBeenCalledWith('security');
   });
 
@@ -79,7 +85,7 @@ describe('bot defaults task tabs', () => {
 
     act(() => tabs[0]!.props.onKeyDown(event('ArrowLeft')));
     expect(onChange).toHaveBeenLastCalledWith('advanced');
-    act(() => tabs[4]!.props.onKeyDown(event('ArrowRight')));
+    act(() => tabs.at(-1)!.props.onKeyDown(event('ArrowRight')));
     expect(onChange).toHaveBeenLastCalledWith('common');
     act(() => tabs[2]!.props.onKeyDown(event('Home')));
     expect(onChange).toHaveBeenLastCalledWith('common');
@@ -111,7 +117,12 @@ describe('trigger-user credential sources', () => {
     const change = async (name: string, value: string) => act(async () => {
       control(name).props.onChange({ currentTarget: { value } });
     });
-    const savedSource = () => JSON.parse(String(request.mock.lastCall?.[1]?.body)).triggerUserAuth.credentialSource;
+    const savedSource = () => {
+      const puts = request.mock.calls.filter(([, init]) => init?.method === 'PUT');
+      const body = puts.at(-1)?.[1]?.body;
+      expect(body).toBeDefined();
+      return JSON.parse(String(body)).triggerUserAuth.credentialSource;
+    };
 
     expect(control('trigger-user-auth-source').props.value).toBe('platform');
     await change('trigger-user-auth-source', 'split');
@@ -247,6 +258,46 @@ describe('Codex-compatible runtime editor', () => {
     });
     return { renderer, root: renderer.root, patchBot };
   }
+
+  it('edits a local launcher, preserves it on failure and explicitly clears it', async () => {
+    const puts: any[] = [];
+    let fail = true;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'PUT') return { ok: true, json: async () => ({ models: [], source: 'static' }) };
+      const body = JSON.parse(String(init.body)); puts.push(body);
+      return { ok: !fail, status: fail ? 500 : 200, json: async () => fail
+        ? { error: 'fixture_save_failed' }
+        : { ok: true, cliId: 'codex', selectionKey: 'codex', model: '', wrapperCli: body.wrapperCli } };
+    }));
+    const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    expect(root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
+    const input = () => root.findByProps({ 'data-input': 'agentLauncherCommand' });
+    const command = '"/opt/My Tools/launcher" --account "work profile"';
+    act(() => input().props.onChange({ currentTarget: { value: command } }));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(input().props.value).toBe(command);
+    expect(puts[0]).toMatchObject({ cliId: 'codex', wrapperCli: command });
+    fail = false;
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('codex'));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(puts.at(-1)).toMatchObject({ replaceCliSelection: true });
+  });
+
+  it('does not offer launcher writes to old daemons and blocks invalid commands before PUT', async () => {
+    const request = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, json: async () => ({ models: [], source: 'static' }) }));
+    vi.stubGlobal('fetch', request);
+    const old = renderAgent({ cliId: 'codex' });
+    expect(old.root.findAllByProps({ 'data-input': 'agentLauncherCommand' })).toHaveLength(0);
+    const { root } = renderAgent({ cliId: 'codex', localLauncherConfigSupported: true });
+    act(() => root.findByProps({ dataInput: 'agentCliId' }).props.onChange('custom-local-cli'));
+    const input = root.findByProps({ 'data-input': 'agentLauncherCommand' });
+    act(() => input.props.onChange({ currentTarget: { value: '"unclosed' } }));
+    await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+    expect(root.findByProps({ 'data-input': 'agentLauncherCommand' }).props['aria-invalid']).toBe(true);
+    expect(request.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(0);
+  });
 
   it('sends the Codex profile only when edited, and resets touched state after authoritative clear', async () => {
     const original = globalThis.fetch;
@@ -1553,6 +1604,42 @@ describe('Codex-compatible runtime editor', () => {
     }
   });
 
+  it('syncs authoritative sandbox fields into the effective summary after an agent save', async () => {
+    const previousFetch = globalThis.fetch;
+    (globalThis as any).fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        cliId: 'codex', cliRuntime: null, cliPathOverride: null, wrapperCli: null,
+        model: '', selectionKey: 'codex', closedMismatchedSessions: 0,
+        localSandboxApplies: true, effectiveSandboxMode: 'scratch', sandboxEnvForce: 'scratch',
+      }),
+    } as any));
+    const original: BotDefaultsRow = {
+      larkAppId: 'cli_runtime', cliId: 'codex', model: '', sandboxMode: 'oncall',
+      localSandboxApplies: false, effectiveSandboxMode: 'off', sandboxEnvForce: 'oncall',
+    };
+    expect(botEffectiveSummary(original).sandbox).toBe('off');
+    try {
+      const { root, renderer, patchBot } = renderAgent(original);
+      await act(async () => {
+        root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(patchBot).toHaveBeenCalled();
+      const patch = patchBot.mock.calls.at(-1)![1] as Partial<BotDefaultsRow>;
+      expect(patch).toMatchObject({
+        localSandboxApplies: true, effectiveSandboxMode: 'scratch', sandboxEnvForce: 'scratch',
+      });
+      expect(botEffectiveSummary({ ...original, ...patch }).sandbox).toBe('scratch');
+      act(() => renderer.unmount());
+    } finally {
+      (globalThis as any).fetch = previousFetch;
+    }
+  });
+
   async function saveAgentWithSweep(body: Record<string, unknown>) {
     const previousFetch = globalThis.fetch;
     (globalThis as any).fetch = vi.fn(async () => ({
@@ -2024,8 +2111,97 @@ describe('bot onboarding Agent availability warning', () => {
 
   it('keeps a failed local job on the local retry path', () => {
     expect(onboardingRetryMode({ registrationMode: 'local' })).toBe('local');
+    expect(onboardingRetryMode({ registrationMode: 'manual' })).toBe('manual');
     expect(onboardingRetryMode({ registrationMode: 'web' })).toBe('web');
     expect(onboardingRetryMode({ registrationMode: 'compat' })).toBe('web');
+    expect(isOnboardingSubmitDisabled(false, 'checking', 'manual')).toBe(false);
+    expect(isOnboardingSubmitDisabled(true, 'qr', 'manual')).toBe(true);
+  });
+
+  it('auto-selects an installed local CLI when claude-code is missing without silently picking API-only mira/riff', () => {
+    expect(selectDefaultOnboardingCliId('claude-code', [
+      { id: 'claude-code', availabilityStatus: 'available', command: 'claude' },
+      { id: 'codex', availabilityStatus: 'available', command: 'codex' },
+    ])).toBe('claude-code');
+
+    expect(selectDefaultOnboardingCliId('claude-code', [
+      { id: 'claude-code', availabilityStatus: 'unavailable', command: 'claude' },
+      { id: 'mira', availabilityStatus: 'available' },
+      { id: 'riff', availabilityStatus: 'available' },
+      { id: 'codex', availabilityStatus: 'available', command: 'codex' },
+    ])).toBe('codex');
+
+    expect(selectDefaultOnboardingCliId('claude-code', [
+      { id: 'claude-code', availabilityStatus: 'unavailable', command: 'claude' },
+      { id: 'mira', availabilityStatus: 'available' },
+      { id: 'riff', availabilityStatus: 'available' },
+    ])).toBe('claude-code');
+  });
+
+  it('shows OverviewPage 0-bot onboarding banner only when confirmed authed, bootstrapped, and 0 configured bots', () => {
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: true,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: 0,
+    })).toBe(true);
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: true,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: null,
+    })).toBe(false);
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: true,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: 1,
+    })).toBe(false);
+    expect(shouldShowZeroBotOnboardingBanner({
+      authed: false,
+      groupsLoaded: true,
+      bootstrapped: true,
+      cardCount: 0,
+      configuredBotCount: 0,
+    })).toBe(false);
+  });
+
+  it('queues a follow-up refreshConfiguredBotCount fetch when invalidated mid-flight so stale 0 cannot overwrite 1', async () => {
+    ui.authed = true;
+    ui.setConfiguredBotCount(0);
+    let resolveFirst!: (res: Response) => void;
+    let markFirstEntered!: () => void;
+    const firstEntered = new Promise<void>(resolve => { markFirstEntered = resolve; });
+    let calls = 0;
+    const mockFetch = vi.fn((_url: string | URL | Request) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>(resolve => {
+          resolveFirst = resolve;
+          markFirstEntered();
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ authed: true, configuredBotCount: 1 }),
+      } as Response);
+    }) as unknown as typeof fetch;
+
+    const first = ui.refreshConfiguredBotCount(mockFetch);
+    await firstEntered;
+    // Onboarding completes while first /api/settings fetch is still pending.
+    const second = ui.refreshConfiguredBotCount(mockFetch);
+    resolveFirst({
+      ok: true,
+      json: async () => ({ authed: true, configuredBotCount: 0 }),
+    } as Response);
+    await Promise.all([first, second]);
+
+    expect(calls).toBe(2);
+    expect(ui.configuredBotCount).toBe(1);
   });
 });
 
@@ -2057,8 +2233,8 @@ describe('owner group follow rule editor', () => {
   const defect = { field: 'name', op: 'endsWith', pattern: '[缺陷同步群]' } as const;
   const alertDescription = { field: 'description', op: 'regex', pattern: '报警处理群|告警处理|值班处理|alarm group|incident triage' } as const;
   const closed = { field: 'name', op: 'contains', pattern: '[已关单]' } as const;
-  function render(config?: BotDefaultsRow['ownerGroupFollow']) {
-    let bot: BotDefaultsRow = { larkAppId: 'cli_follow', ownerGroupFollow: config };
+  function render(config?: BotDefaultsRow['ownerGroupFollow'], defaultOncallEnabled = false) {
+    let bot: BotDefaultsRow = { larkAppId: 'cli_follow', ownerGroupFollow: config, defaultOncall: { enabled: defaultOncallEnabled } };
     let renderer!: TestRenderer.ReactTestRenderer;
     const request = vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(init.body as string);
@@ -2094,6 +2270,26 @@ describe('owner group follow rule editor', () => {
     };
   }
   const type = (node: TestRenderer.ReactTestInstance, value: string) => act(() => node.props.onChange({ currentTarget: { value } }));
+
+  it('edits the Oncall member limit and keeps the saved value when toggling follow', async () => {
+    const h = render({ enabled: true });
+    const input = () => h.input('ownerGroupFollowMaxOncallChatMembers');
+    expect(input().props.value).toBe('50');
+    for (const invalid of ['', '0', '-3', '4.5', '9007199254740992']) {
+      type(input(), invalid);
+      await h.save();
+      expect(h.request).not.toHaveBeenCalled();
+    }
+    type(input(), '25');
+    await h.save();
+    expect(h.lastBody()).toMatchObject({ enabled: true, maxOncallChatMembers: 25 });
+    await h.toggle(false);
+    expect(h.lastBody()).toEqual({ enabled: false, maxOncallChatMembers: 25 });
+    type(input(), '50');
+    await h.save();
+    expect(h.lastBody()).not.toHaveProperty('maxOncallChatMembers');
+    expect(input().props.value).toBe('50');
+  });
 
   it('switches scope with presets, deduplicates repeated clicks and clears only the include rules in all mode', async () => {
     const h = render({ enabled: true, pollIntervalSeconds: 90, excludeChatIds: ['oc_legacy'] });
@@ -2184,6 +2380,19 @@ describe('owner group follow rule editor', () => {
     expect(result().children.join('')).toMatch(/(?:命中排除规则|Matched exclude rule) #1/);
     expect(h.request).not.toHaveBeenCalled();
   });
+  it('keeps a matching Oncall preview conditional on the actual chat member count', () => {
+    const h = render(undefined, true);
+    const result = () => h.renderer.root.findByType('output').children.join('');
+    const countCheck = /人数检查|member count/i;
+    expect(result()).toMatch(countCheck);
+    act(() => h.preset('defect-sync').props.onClick());
+    type(h.input('ownerGroupFollowTestName'), 'Example [缺陷同步群]');
+    expect(result()).toMatch(/(?:命中包含规则|Matched include rule) #1/);
+    expect(result()).toMatch(countCheck);
+    type(h.input('ownerGroupFollowTestName'), 'Unrelated');
+    expect(result()).toMatch(/未命中任何包含规则|No include rule matched/);
+    expect(result()).not.toMatch(countCheck);
+  });
 
   it('toggles only saved settings and resets draft on authoritative filter changes and bot switches', async () => {
     const saved = { enabled: true, pollIntervalSeconds: 90, includeRules: [defect], excludeRules: [closed], excludeChatIds: ['oc_saved'] };
@@ -2242,10 +2451,14 @@ describe('riff CLI switch persistence (PR #467 P1)', () => {
     // （DropdownField 是自定义组件：按组件 prop dataInput 定位并调用其 onChange）
     act(() => { root.findByProps({ dataInput: 'agentCliId' }).props.onChange('riff'); });
     expect(root.findAllByProps({ 'data-action': 'save-agent' })).toHaveLength(0);
-    // Agent 配置已下线：面板不得再渲染 riff-agent 输入框
-    expect(root.findAllByProps({ 'data-input': 'riff-agent' })).toHaveLength(0);
+    // Riff Agent 下拉默认 codex，支持切换到 claude；切到 claude 后模型建议列表同步切换。
+    expect(root.findByProps({ dataInput: 'riff-agent' }).props.value).toBe('codex');
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('claude'); });
+    const datalistOptions = root.findByType('datalist').findAllByType('option').map(o => o.props.value);
+    expect(datalistOptions).toContain('gemini-4-neon');
+    expect(datalistOptions).toContain('glm-5.3');
     // 运行环境选择 CN、思考等级选择 xhigh → 保存的 PUT /riff 必须一起携带
-    // sandboxCluster / reasoningEffort。
+    // sandboxCluster / agent / reasoningEffort。
     act(() => { root.findByProps({ dataInput: 'riff-sandbox-cluster' }).props.onChange('cn'); });
     act(() => { root.findByProps({ dataInput: 'riff-reasoning-effort' }).props.onChange('xhigh'); });
     const baseUrlInput = root.findByProps({ 'data-input': 'riff-base-url' });
@@ -2256,7 +2469,58 @@ describe('riff CLI switch persistence (PR #467 P1)', () => {
     const puts = requests.filter(r => r.method === 'PUT');
     expect(puts.map(r => r.url.split('/').pop())).toEqual(['riff', 'agent']);
     expect(puts[1]!.body).toEqual({ cliId: 'riff', model: '' });
-    expect(JSON.parse(puts[0]!.body.riff)).toMatchObject({ sandboxCluster: 'cn', reasoningEffort: 'xhigh' });
+    expect(JSON.parse(puts[0]!.body.riff)).toMatchObject({ sandboxCluster: 'cn', agent: 'claude', reasoningEffort: 'xhigh' });
+  });
+
+  it('clears an explicitly configured model on either Riff agent transition before saving', async () => {
+    const requests: Array<{ method: string; url: string; body: any }> = [];
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      requests.push({ method: init?.method ?? 'GET', url: String(url), body: init?.body ? JSON.parse(init.body) : undefined });
+      const body = String(url).endsWith('/agent')
+        ? { ok: true, cliId: 'riff', wrapperCli: null, model: '', selectionKey: 'riff' }
+        : { ok: true, riff: init?.body ? JSON.parse(init.body).riff : JSON.stringify({}) };
+      return { ok: true, status: 200, json: async () => body } as any;
+    };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(BotAgentSection, {
+        bot: {
+          larkAppId: 'cli_riff_agent_model', cliId: 'riff', model: '',
+          riff: {
+            baseUrl: 'https://riff.example', sandboxCluster: 'cn', agent: 'codex',
+            model: 'gpt-5.5', reasoningEffort: 'high',
+          },
+        },
+        sessionFallback: 'riff',
+        cliState: {
+          options: [{ id: 'codex', label: 'Codex' }, { id: 'riff', label: 'Riff' }],
+          ttadkModelDefault: 'glm-5.1',
+          ttadkModelSuggestions: [],
+        },
+        patchBot: () => undefined,
+      }));
+    });
+    const root = renderer.root;
+    expect(root.findByProps({ dataInput: 'riff-agent' }).props.value).toBe('codex');
+    expect(root.findByProps({ 'data-input': 'riff-model' }).props.value).toBe('gpt-5.5');
+
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('claude'); });
+    expect(root.findByProps({ 'data-input': 'riff-model' }).props.value).toBe('');
+    expect(root.findByProps({ dataInput: 'riff-reasoning-effort' }).props.value).toBe('high');
+
+    // The reset is deliberately unconditional, not based on either suggestion list.
+    act(() => { root.findByProps({ 'data-input': 'riff-model' }).props.onChange({ currentTarget: { value: 'glm-5.3' } }); });
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('codex'); });
+    expect(root.findByProps({ 'data-input': 'riff-model' }).props.value).toBe('');
+    act(() => { root.findByProps({ dataInput: 'riff-agent' }).props.onChange('claude'); });
+
+    await act(async () => { await root.findByProps({ 'data-action': 'save-riff' }).props.onClick(); });
+    const put = requests.find(r => r.method === 'PUT' && r.url.endsWith('/riff'))!;
+    const saved = JSON.parse(put.body.riff);
+    expect(saved).toMatchObject({
+      baseUrl: 'https://riff.example', sandboxCluster: 'cn', agent: 'claude', reasoningEffort: 'high',
+    });
+    expect(saved).not.toHaveProperty('model');
   });
 
   it('resets the native-subagent editor from the authoritative Trae-to-Riff response', async () => {
@@ -2587,7 +2851,7 @@ describe('reply-card usage display mode', () => {
       .toContain('write_failed');
   });
 
-  it('toggles showUsageQuota independently, rolls back on error, and hides when usageSupported is false', async () => {
+  it('toggles showUsageQuota independently and keeps token controls for CLIs without rolling quotas', async () => {
     const putCardPref = vi.fn(async (patch: Record<string, unknown>) => ({
       ok: true,
       status: 200,
@@ -2596,7 +2860,7 @@ describe('reply-card usage display mode', () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_quota', usageSupported: true },
+        bot: { larkAppId: 'cli_quota', cliId: 'claude-code', usageSupported: true, usageQuotaSupported: true },
         putCardPref,
       }));
     });
@@ -2618,14 +2882,22 @@ describe('reply-card usage display mode', () => {
     });
     expect(toggle().props.checked).toBe(false);
 
-    // Hidden when usageSupported is false
     act(() => {
       renderer.update(React.createElement(CardBehaviorSection, {
-        bot: { larkAppId: 'cli_quota', usageSupported: false },
+        bot: { larkAppId: 'cli_quota', cliId: 'codex', usageSupported: true, usageQuotaSupported: false },
         putCardPref,
       }));
     });
     expect(renderer.root.findAllByProps({ 'data-action': 'toggle-show-usage-quota' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ id: 'bd-menu-usageDisplay' })).toBeDefined();
+
+    act(() => {
+      renderer.update(React.createElement(CardBehaviorSection, {
+        bot: { larkAppId: 'cli_quota', cliId: 'codex', usageSupported: true, usageQuotaSupported: true },
+        putCardPref,
+      }));
+    });
+    expect(toggle().props.checked).toBe(false);
   });
 });
 

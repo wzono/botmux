@@ -1,3 +1,4 @@
+import { recoverEmptyImReply } from '../src/services/im-delivery-recovery.js';
 /**
  * Lifecycle coverage for the independent bottom-of-thread terminal strip.
  * These tests drive the real worker IPC handler so the receipt cannot regress
@@ -5,7 +6,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -59,7 +60,8 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({
     config: botConfig,
-    resolvedAllowedUsers: [],
+    resolvedAllowedUsers: ['ou_recovery_actor'],
+    resolvedBlockedUsers: [],
     botOpenId: 'ou_bot',
     botName: 'TestBot',
   })),
@@ -71,6 +73,7 @@ vi.mock('../src/bot-registry.js', () => ({
   resolveReplyDelivery: vi.fn(() => botConfig.replyDelivery),
   normalizeUsageDisplay: vi.fn(() => 'footer'),
   resolveUsageDisplay: vi.fn(() => 'footer'),
+  resolveShowUsageQuota: vi.fn(() => false),
 }));
 
 // Fresh per run, not a fixed path: a reply-card record left by an earlier run
@@ -87,6 +90,7 @@ vi.mock('../src/config.js', () => ({
 }));
 
 vi.mock('../src/services/session-store.js', () => ({
+  getSession: vi.fn(() => undefined),
   registerSessionBridgeSendMarkerCleanupFence: vi.fn(),
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
@@ -115,7 +119,7 @@ import { beginOrdinaryTurnRecovery, disposeOrdinaryTurnRecovery } from '../src/s
 import { beginFinalOutputDelivery, waitForFinalOutputDeliveryDrain } from '../src/core/final-output-delivery-drain.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { buildTurnFailedCard, buildTurnTerminalFooterPatch, buildTurnTerminalReceiptCard } from '../src/im/lark/card-builder.js';
-import { getMessageDetail, updateMessage, resolveCardKitId, patchCardStreamElement, insertCardElements, replaceCardElement } from '../src/im/lark/client.js';
+import { addReaction, getMessageDetail, removeReaction, updateMessage, resolveCardKitId, patchCardStreamElement, insertCardElements, replaceCardElement } from '../src/im/lark/client.js';
 import { nextStepIdle, noteNextStepTurnStarted } from '../src/core/next-step-suggestion.js';
 import { nextStepIo } from '../src/core/next-step-io.js';
 import { recapIdle } from '../src/core/turn-recap-state.js';
@@ -128,6 +132,25 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
+
+vi.mock('../src/services/im-delivery-recovery-evidence.js', () => ({ readImDeliveryRecoveryOrigin: vi.fn(), readImDeliveryRecoveryEvidence: vi.fn() }));
+vi.mock('../src/services/im-delivery-recovery-summary.js', () => ({ generateDeliveryRecoverySummary: vi.fn() }));
+import { readImDeliveryRecoveryOrigin, readImDeliveryRecoveryEvidence } from '../src/services/im-delivery-recovery-evidence.js';
+import { generateDeliveryRecoverySummary } from '../src/services/im-delivery-recovery-summary.js';
+import { existingImDeliveryOutput } from '../src/services/im-delivery-recovery.js';
+import { t } from '../src/i18n/index.js';
+import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
+import { getSkillFeedbackStore } from '../src/services/skill-feedback-store.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { controllerForSession } from '../src/core/session-controller.js';
+import { dashboardEventBus } from '../src/core/dashboard-events.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { getSession } from '../src/services/session-store.js';
+import { noteHumanTurnBlockResolved } from '../src/core/turn-outcome.js';
+const readOrigin = vi.mocked(readImDeliveryRecoveryOrigin);
+const readEvidence = vi.mocked(readImDeliveryRecoveryEvidence);
+const selectSummary = vi.mocked(generateDeliveryRecoverySummary);
+const persistTerminal = vi.fn();
 
 const sessions: DaemonSession[] = [];
 let terminalPersistGate: Promise<void> | undefined;
@@ -221,6 +244,10 @@ const sessionReplyMock = vi.fn(async () => 'om_terminal_receipt');
 describe('independent turn terminal receipt', () => {
   beforeEach(() => {
     terminalPersistGate = undefined;
+    readOrigin.mockReset();
+    readEvidence.mockReset();
+    selectSummary.mockReset();
+    persistTerminal.mockClear();
     for (const key of Object.keys(botConfig)) delete botConfig[key];
     Object.assign(botConfig, {
       // The receipt strip is the send-delivery UI contract; traex / claude-code /
@@ -237,7 +264,7 @@ describe('independent turn terminal receipt', () => {
       getSessionWorkingDir: () => '/tmp',
       getActiveCount: () => 1,
       closeSession: vi.fn(),
-      onTurnTerminal: () => terminalPersistGate,
+      onTurnTerminal: (...args: unknown[]) => { persistTerminal(...args); return terminalPersistGate; },
     } as any);
   });
 
@@ -300,6 +327,497 @@ describe('independent turn terminal receipt', () => {
         expect.stringMatching(/未生成可交付答复|without an answer to deliver/), 'text', appId, turnId,
         expect.objectContaining({ replyTarget: target, sourceSessionId: sessionId }));
     }
+  });
+
+  describe('Codex empty final on the original IM topic', () => {
+    const original = { mode: 'thread', rootMessageId: 'om_original_incident' } as const;
+    const participant = 'ou_recovery_actor';
+    let finished: Record<string, unknown>[];
+    let unsubscribe: () => void;
+    beforeEach(() => {
+      finished = [];
+      unsubscribe = dashboardEventBus.subscribe(event => {
+        if (event.type === 'turn.finished') finished.push(event.body as Record<string, unknown>);
+      });
+    });
+    afterEach(() => unsubscribe());
+
+    function incident(suffix: string, enabled = true, scoped = false) {
+      Object.assign(botConfig, { cliId: 'codex', ...(enabled ? { imEmptyReplyRecovery: true } : {}) });
+      const ds = makeDs();
+      ds.session.cliId = 'codex';
+      const turnId = 'om_recovery_' + suffix;
+      if (scoped) ds.session.sessionId = 'scoped-' + suffix;
+      bindLarkTurn(ds, turnId, 'om_unrelated_later_topic');
+      ds.lastCliInputTurnId = turnId;
+      ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+      if (scoped) ds.initConfig!.sessionContract = controllerForSession(ds, true)!.bindWorker(1);
+      const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId };
+      outputDeliveryJournal(dataDir, ds.larkAppId).rememberSink(key.sessionId, turnId, {
+        kind: 'im', chatId: ds.chatId, chatType: ds.chatType, answerRequired: true,
+        ...(enabled ? { recoverEmptyReply: true } : {}),
+        context: { target: original, requesterOpenId: participant, requesterIsBot: false, sourceMessageId: turnId },
+      });
+      readOrigin.mockReturnValue({ sourceMessageId: turnId, senderOpenId: participant,
+        placement: { kind: 'thread', rootMessageId: original.rootMessageId } });
+      readEvidence.mockResolvedValue({
+        sourceMessageId: turnId, senderOpenId: participant,
+        placement: { kind: 'thread', rootMessageId: original.rootMessageId },
+        summaryInput: { sourceTurnId: turnId, userTask: '应怎样修复？', approvedFacts: [
+          { kind: 'public_progress', sourceTurnId: turnId, text: '已核对日志。' },
+        ] },
+      });
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      // An initial attempt can finish with no deliverable text or background work.
+      const terminal = terminalMsg(turnId, { sessionId: ds.session.sessionId, outputDisposition: 'empty_answer' });
+      return { ds, key, terminal, ledger: new TurnSendLedger(dataDir) };
+    }
+
+    it('claims synthesis once across sequential replay and reopening the durable journal', async () => {
+      const { ds, key } = incident('claim_reopen');
+      selectSummary.mockResolvedValue({ kind: 'blocked', reason: 'no_evidence' });
+      let journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      const publishFinal = vi.fn(async () => {});
+      const run = () => recoverEmptyImReply({ dataDir, key, journal, botOpenId: 'ou_bot',
+        assertCurrent() {}, publishFinal,
+        sink: { kind: 'im', chatId: ds.chatId, chatType: ds.chatType, answerRequired: true, recoverEmptyReply: true,
+          context: { target: original, requesterOpenId: participant, requesterIsBot: false, sourceMessageId: key.turnId } } });
+      expect(await run()).toEqual({ kind: 'unavailable' });
+      expect(readEvidence).toHaveBeenCalledTimes(1);
+      expect(selectSummary).toHaveBeenCalledTimes(1);
+      expect(await run()).toEqual({ kind: 'unavailable' });
+      journal.close();
+      journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      expect(await run()).toEqual({ kind: 'unavailable' });
+      expect(readEvidence).toHaveBeenCalledTimes(1);
+      expect(selectSummary).toHaveBeenCalledTimes(1);
+      expect(publishFinal).not.toHaveBeenCalled();
+    });
+
+    it('keeps native completion but records failed delivery for a partial recovery, once on the frozen topic', async () => {
+      const { ds, key, terminal, ledger } = incident('partial');
+      const text = '本轮没有生成完整答复。已核对日志。';
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      selectSummary.mockImplementationOnce(async () => {
+        await gate;
+        return { kind: 'partial', text, reason: 'insufficient_evidence' };
+      });
+      const pending = deliver(ds, terminal, terminal);
+      await vi.waitFor(() => expect(selectSummary).toHaveBeenCalledOnce());
+      release();
+      await pending;
+      await settle(ds);
+      expect(readEvidence).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        sourceMessageId: key.turnId, expectedSenderOpenId: participant, chatId: ds.chatId,
+      }), readOrigin.mock.results[0].value);
+      expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(), text, 'text', ds.larkAppId,
+        key.turnId, expect.objectContaining({ replyTarget: original, sourceSessionId: key.sessionId }));
+      expect(persistTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'completed' }),
+        expect.objectContaining({ deliveryStatus: 'failed' }));
+      expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+      expect(finished).toMatchObject([{ turnId: key.turnId, terminalStatus: 'failed', status: 'error' }]);
+      expect(buildTurnTerminalReceiptCard).not.toHaveBeenCalled();
+    });
+
+    it('publishes a verified result only once across concurrent IPC and later replay', async () => {
+      const { ds, key, terminal, ledger } = incident('verified');
+      const text = '本轮已核验的结果正文。';
+      const platformMessageId = 'om_recovered_card';
+      sessionReplyMock.mockResolvedValue(platformMessageId);
+      ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, audience: 'everyone' });
+      selectSummary.mockResolvedValue({ kind: 'recovered', text });
+      await deliver(ds, terminal, terminal);
+      await settle(ds);
+      await deliver(ds, terminal);
+      await settle(ds);
+      expect(readEvidence).toHaveBeenCalledOnce();
+      expect(selectSummary).toHaveBeenCalledOnce();
+      expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.stringContaining(text), 'interactive', ds.larkAppId,
+        key.turnId, expect.objectContaining({ replyTarget: original, uuid: expect.stringMatching(/^bf_/) }));
+      const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      expect(journal.forTurn(key.sessionId, key.turnId)).toMatchObject([
+        { state: 'settled', sink: { kind: 'im', context: { target: original } }, output: { content: text },
+          receipt: { status: 'delivered', messageId: platformMessageId } },
+      ]);
+      expect(ledger.readFinalForAttempt(key)?.messageId).toBe(platformMessageId);
+      expect(ds.turnTerminalCarriers?.get(key.turnId)).toMatchObject({ messageId: platformMessageId, responseKind: 'final' });
+      const feedback = await getSkillFeedbackStore(dataDir);
+      const row = await feedback.findDeliveryByPlatformMessage('lark', ds.larkAppId, platformMessageId);
+      expect(row).toMatchObject({ sessionId: key.sessionId, turnId: key.turnId, cliId: 'codex',
+        status: 'delivered', cardMode: 'feedback', policy: { enabled: true }, platformMessageId });
+      expect(row?.baseCard).toMatchObject({ schema: '2.0' });
+      expect(finished).toMatchObject([{ turnId: key.turnId, terminalStatus: 'completed', status: 'success' }]);
+      expect(persistTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'completed' }),
+        expect.objectContaining({ workerGeneration: expect.any(Number) }));
+      expect(persistTerminal.mock.calls.some(([, , ctx]) => ctx?.deliveryStatus === 'failed')).toBe(false);
+    });
+
+    function nativeFinal(ds: DaemonSession, turnId: string, text: string) {
+      const output = { type: 'final_output', sessionId: ds.session.sessionId, turnId, content: text, lastUuid: 'native-' + turnId } as const;
+      const { id, fingerprint } = outputSnapshot(ds.larkAppId, output);
+      return { ...output, handoff: { version: 2, id, fingerprint, token: 'trial' } } as const;
+    }
+
+    it.each([false, true])('settles the first late empty terminal against its retired execution and exact native receipt (native owner=%s)', async hasOwner => {
+      const { ds, key, terminal, ledger } = incident('retired_' + hasOwner, true, true);
+      const controller = controllerForSession(ds)!;
+      const producer = controller.store.read(controller.ref)!.worker!;
+      const bind = (id: string) => {
+        const runtime = controller.reserveBinding(id, producer);
+        controller.bindRuntime(id, producer, { backend: 'tmux', physicalId: id, proof: 'process_start' });
+        return runtime;
+      };
+      const runtime = bind('fixture-original');
+      const execution = controller.admitInput(key.turnId);
+      controller.store.bindQueuedExecution(controller.ref, execution, runtime);
+      controller.store.apply(controller.ref, { type: 'execution_phase', execution, runtime, phase: 'running' });
+      const final = nativeFinal(ds, key.turnId, '原轮完整答复');
+      let release!: () => void;
+      const provider = new Promise<void>(resolve => { release = resolve; });
+      sessionReplyMock.mockImplementationOnce(async (...args: any[]) => {
+        await provider;
+        await args[5]?.beforeWrite?.();
+        return 'om_retired_provider_ack';
+      });
+      const inFlight = hasOwner ? deliver(ds, final) : undefined;
+      try {
+        if (hasOwner) await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalledOnce());
+        const successor = bind('fixture-successor');
+        const next = controller.admitInput('om_followup');
+        controller.store.bindQueuedExecution(controller.ref, next, successor);
+        controller.store.apply(controller.ref, { type: 'execution_phase', execution: next, runtime: successor, phase: 'running' });
+        ds.lastCliInputTurnId = next.turnId;
+        ds.currentTurnId = next.turnId;
+        const event = { ...terminal, sessionContract: { version: 2 as const, session: controller.ref, producer,
+          eventId: producer.workerId + ':1', sequence: 1, scope: { runtime, execution } } };
+        expect(controller.gateway.admit('turn_terminal', event.sessionContract, producer).kind).toBe('historical');
+        await deliver(ds, event);
+        expect(readOrigin).toHaveBeenCalledOnce();
+        expect(readEvidence).not.toHaveBeenCalled();
+        expect(selectSummary).not.toHaveBeenCalled();
+        expect(persistTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'completed', turnId: key.turnId }),
+          expect.objectContaining({ deliveryStatus: 'pending' }));
+        if (hasOwner) {
+          expect(finished).toEqual([]);
+          expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+        }
+      } finally { release(); await inFlight; }
+      const status = hasOwner ? 'completed' : 'failed';
+      await vi.waitFor(() => expect(finished).toMatchObject([{ turnId: key.turnId, terminalStatus: status }]), { timeout: 7500 });
+      const db = openDatabaseSyncOrThrow(join(dataDir, 'botmux-feedback.sqlite'), { readOnly: true });
+      try {
+        expect(db.prepare('select status from turn_terminals where bot_app_id=? and session_id=? and turn_id=?')
+          .get(ds.larkAppId, key.sessionId, key.turnId)).toMatchObject({ status });
+      } finally { db.close(); }
+      expect(sessionReplyMock).toHaveBeenCalledTimes(hasOwner ? 1 : 0);
+      expect(ledger.readFinalForAttempt(key)?.messageId).toBe(hasOwner ? 'om_retired_provider_ack' : undefined);
+    });
+
+    it.each(['persisted', 'arrives_before_recovery', 'provider_in_flight'] as const)(
+      'leaves the native final with its original owner when %s', async timing => {
+        const { ds, key, terminal, ledger } = incident('native_' + timing);
+        const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+        const final = nativeFinal(ds, key.turnId, '正常原生正文-' + timing);
+        const publishedId = 'om_native_' + timing;
+        let releaseSummary!: () => void;
+        const summaryGate = new Promise<void>(resolve => { releaseSummary = resolve; });
+        selectSummary.mockImplementation(async () => { await summaryGate; return { kind: 'recovered', text: '不应投递的补交草稿' }; });
+        let releaseSend!: () => void;
+        const providerGate = new Promise<void>(resolve => { releaseSend = resolve; });
+        sessionReplyMock.mockImplementation(async (...args: any[]) => {
+          if (timing === 'provider_in_flight' && args[2] === 'interactive') await providerGate;
+          await args[5]?.beforeWrite?.();
+          return publishedId;
+        });
+        let originalOutput: Promise<void> | undefined;
+        let emptyTurn: Promise<void> | undefined;
+        try {
+          if (timing === 'persisted') {
+            journal.accept(outputSnapshot(ds.larkAppId, final), journal.sink(key.sessionId, key.turnId)!);
+            emptyTurn = deliver(ds, terminal);
+            await emptyTurn;
+            expect(readOrigin).toHaveBeenCalledOnce();
+            expect(readEvidence).not.toHaveBeenCalled();
+            expect(selectSummary).not.toHaveBeenCalled();
+            expect(sessionReplyMock).not.toHaveBeenCalled();
+            expect(finished).toEqual([]);
+            expect(persistTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'completed' }),
+              expect.objectContaining({ deliveryStatus: 'pending' }));
+            originalOutput = deliver(ds, final);
+          } else {
+            emptyTurn = deliver(ds, terminal);
+            await vi.waitFor(() => expect(selectSummary).toHaveBeenCalledOnce());
+            originalOutput = deliver(ds, final);
+            if (timing === 'arrives_before_recovery') await originalOutput;
+            else {
+              await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalledOnce());
+              expect(ledger.read(key)?.publication).toBeDefined();
+            }
+            releaseSummary();
+            await vi.waitFor(() => expect(persistTerminal).toHaveBeenCalled());
+            expect(persistTerminal.mock.calls.some(([, , ctx]) => ctx?.deliveryStatus === 'failed')).toBe(false);
+            if (timing === 'provider_in_flight') {
+              expect(finished).toEqual([]);
+              expect(persistTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'completed' }),
+                expect.objectContaining({ deliveryStatus: 'pending' }));
+            }
+            releaseSend();
+          }
+        } finally { releaseSummary(); releaseSend(); await Promise.all([emptyTurn, originalOutput]); }
+        await settle(ds);
+        expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+        expect(sessionReplyMock.mock.calls[0]?.[2]).toBe('interactive');
+        expect(sessionReplyMock.mock.calls[0]?.[1]).toContain(final.content);
+        expect(ledger.readFinalForAttempt(key)?.messageId).toBe(publishedId);
+        // Reconciliation must finish without another terminal or another user message.
+        await vi.waitFor(() => expect(finished).toMatchObject([
+          { turnId: key.turnId, terminalStatus: 'completed', status: 'success' },
+        ]), { timeout: 7500 });
+        if (timing !== 'arrives_before_recovery') {
+          const store = await getSkillFeedbackStore(dataDir);
+          await vi.waitFor(async () => expect(await store.findDeliveryByPlatformMessage('lark', ds.larkAppId, publishedId))
+            .toMatchObject({ status: 'completed', sessionId: key.sessionId, turnId: key.turnId }), { timeout: 7500 });
+        }
+        await deliver(ds, terminal);
+        expect(finished).toHaveLength(1);
+        expect(journal.forTurn(key.sessionId, key.turnId)).toMatchObject([
+          { state: 'settled', output: { lastUuid: final.lastUuid }, receipt: { status: 'delivered', messageId: publishedId } },
+        ]);
+      });
+
+    it('publishes one failed delivery only after the native output permanently loses its frozen destination', async () => {
+      const { ds, key, terminal, ledger } = incident('native_rejected');
+      const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      const final = nativeFinal(ds, key.turnId, '禁止改发到其他群的正文');
+      journal.accept(outputSnapshot(ds.larkAppId, final), journal.sink(key.sessionId, key.turnId)!);
+      await deliver(ds, terminal);
+      expect(finished).toEqual([]);
+      expect(persistTerminal).toHaveBeenCalledWith(ds, expect.objectContaining({ status: 'completed' }),
+        expect.objectContaining({ deliveryStatus: 'pending' }));
+      // Force the real frozen-channel guard to return a terminal rejection.
+      ds.chatId = 'oc_different_group';
+      await deliver(ds, final);
+      await vi.waitFor(() => expect(finished).toMatchObject([
+        { turnId: key.turnId, terminalStatus: 'failed', status: 'error' },
+      ]), { timeout: 7500 });
+      expect(journal.forTurn(key.sessionId, key.turnId)).toMatchObject([{ state: 'rejected' }]);
+      expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+      expect(sessionReplyMock.mock.calls.some(([, body]) => String(body).includes(final.content))).toBe(false);
+      expect(selectSummary).not.toHaveBeenCalled();
+      const db = openDatabaseSyncOrThrow(join(dataDir, 'botmux-feedback.sqlite'), { readOnly: true });
+      try {
+        expect(db.prepare('select status from turn_terminals where bot_app_id=? and session_id=? and turn_id=?')
+          .get(ds.larkAppId, key.sessionId, key.turnId)).toMatchObject({ status: 'failed' });
+      } finally { db.close(); }
+      await deliver(ds, terminal);
+      expect(finished).toHaveLength(1);
+    });
+
+    it('does not recover a legitimately silent unmentioned topic or a silent scheduled turn', async () => {
+      Object.assign(botConfig, { cliId: 'codex', imEmptyReplyRecovery: true, replyDelivery: 'transcript' });
+      for (const turnId of ['om_silent_nonmention', 'schedule:quiet:fixture']) {
+        const ds = makeDs();
+        ds.session.cliId = 'codex';
+        bindLarkTurn(ds, turnId);
+        ds.session.promptInjection = 'none';
+        if (turnId.startsWith('schedule:')) armSilentScheduledTurn(ds, turnId);
+        else recordTurnExplicitMention(ds, turnId, false);
+        __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+        await deliver(ds, terminalMsg(turnId, { outputDisposition: 'nothing_to_send' }));
+        await settle(ds);
+      }
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+      expect(sessionReplyMock).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, 'host_execution', 'settled'] as const)('leaves an absorbed input with its host (coverage=%s)', async coverage => {
+      const hostDelivered = coverage === 'settled';
+      const { ds, key, terminal, ledger } = incident('absorbed_' + coverage);
+      const host = { ...key, turnId: 'om_shared_host' };
+      bindLarkTurn(ds, host.turnId, original.rootMessageId);
+      bindLarkTurn(ds, key.turnId, original.rootMessageId);
+      if (hostDelivered) {
+        await ledger.execute(host, 'final', 'combined result', async () => 'om_shared_result',
+          { resolveSettledAbsorbedTurnIds: () => [key.turnId] });
+      }
+      await deliver(ds, { ...terminal, absorbedIntoTurnId: host.turnId, absorbedCoverage: coverage });
+      await settle(ds);
+      expect(readOrigin).not.toHaveBeenCalled();
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+      expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+      if (hostDelivered) {
+        expect(ledger.readFinalForAttempt(host)?.messageId).toBe('om_shared_result');
+        expect(sessionReplyMock).not.toHaveBeenCalled();
+      } else {
+        expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(), t('worker.required_reply_missing'), 'text',
+          ds.larkAppId, key.turnId, expect.objectContaining({ replyTarget: original }));
+      }
+    });
+
+    it('keeps an existing required-reply policy when no eligible original mention can be proved', async () => {
+      const { ds, key, terminal } = incident('unproven_mention');
+      readOrigin.mockReturnValue(undefined);
+      await deliver(ds, terminal);
+      await settle(ds);
+      expect(readOrigin).toHaveBeenCalledOnce();
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+      expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(),
+        t('worker.required_reply_missing'), 'text', ds.larkAppId, key.turnId,
+        expect.objectContaining({ replyTarget: original }));
+      expect(persistTerminal.mock.calls.some(([, , ctx]) => ctx?.deliveryStatus === 'failed')).toBe(false);
+    });
+
+    it('bypasses recovery and additional publication for a confirmed original final', async () => {
+      const { ds, key, terminal, ledger } = incident('already_received');
+      await ledger.execute(key, 'final', '原始完整结果', async () => 'om_original_final');
+      await deliver(ds, terminal);
+      await settle(ds);
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+      expect(sessionReplyMock).not.toHaveBeenCalled();
+      expect(ledger.readFinalForAttempt(key)?.messageId).toBe('om_original_final');
+    });
+
+    it.each([false, true])('preserves unknown provider outcome even with an unrelated journal row (%s)', async unrelated => {
+      const { ds, key, terminal, ledger } = incident('provider_unknown_' + unrelated);
+      const dispatch = vi.fn(async () => { throw new Error('transport lost after write'); });
+      await expect(ledger.execute(key, 'final', '原结果正文', dispatch, { fenced: true })).rejects.toThrow();
+      const pending = ledger.read(key)?.publication;
+      expect(pending).toBeDefined();
+      if (unrelated) {
+        const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+        const other = nativeFinal(ds, key.turnId, '同轮另一条独立输出');
+        journal.accept(outputSnapshot(ds.larkAppId, other), journal.sink(key.sessionId, key.turnId)!);
+      }
+      await deliver(ds, terminal, terminal);
+      await settle(ds);
+      // Admission now proves that the original group participant addressed this bot
+      // before it may expose even the existence of an unconfirmed publication.
+      expect(readOrigin).toHaveBeenCalledOnce();
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+      expect(dispatch).toHaveBeenCalledOnce();
+      const notice = existingImDeliveryOutput({ dataDir, key, journal: outputDeliveryJournal(dataDir, ds.larkAppId) }, ledger);
+      expect(notice?.kind).toBe('uncertain');
+      expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(), notice?.kind === 'uncertain' && notice.text, 'text',
+        ds.larkAppId, key.turnId, expect.objectContaining({ replyTarget: original }));
+      expect(ledger.read(key)?.publication).toEqual(pending);
+      expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+    });
+
+    it('drops recovery when a human follow-up takes over while the summary is pending', async () => {
+      const { ds, key, terminal, ledger } = incident('manual_takeover');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      selectSummary.mockImplementationOnce(async () => {
+        await gate;
+        return { kind: 'recovered', text: '旧回合结果' };
+      });
+      const pending = deliver(ds, terminal);
+      await vi.waitFor(() => expect(selectSummary).toHaveBeenCalledOnce());
+      ds.lastCliInputTurnId = 'om_human_followup';
+      ds.currentTurnId = ds.lastCliInputTurnId;
+      release();
+      await pending;
+      await settle(ds);
+      expect(sessionReplyMock).not.toHaveBeenCalled();
+      expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+    });
+
+    it('suppresses the recovered answer and its transport notice after human takeover at the provider boundary', async () => {
+      const { ds, key, terminal, ledger } = incident('provider_takeover');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const writes: string[] = [];
+      const answer = 'Original answer awaiting delivery.';
+      selectSummary.mockResolvedValue({ kind: 'recovered', text: answer });
+      sessionReplyMock.mockImplementation(async (...args: any[]) => {
+        await gate;
+        await args[5]?.beforeWrite?.();
+        writes.push(args[2]);
+        return 'om_provider_reply';
+      });
+      const handling = deliver(ds, terminal);
+      try {
+        await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalledWith(expect.anything(),
+          expect.stringContaining(answer), 'interactive', ds.larkAppId, key.turnId, expect.anything()));
+        ds.currentTurnId = 'om_human_successor';
+        ds.lastCliInputTurnId = ds.currentTurnId;
+      } finally {
+        release();
+        await handling;
+      }
+      await settle(ds);
+      expect(writes).toEqual([]);
+      expect(ledger.readFinalForAttempt(key)).toBeUndefined();
+    });
+
+    it('preserves an unknown third provider write in a multipart final', async () => {
+      const { ds, key, terminal, ledger } = incident('multipart_unknown');
+      const observed: number[] = [];
+      await expect(ledger.executeNonIdempotentSequence(key, 'final', 'original multipart reply', 4, async (index, effect) => {
+        effect.providerRequestStarted();
+        observed.push(index);
+        if (index === 2) throw new Error('connection closed after provider request');
+      }, 'om_destination')).rejects.toThrow();
+      const previous = ledger.read(key)?.nonIdempotentSequence;
+      expect(previous).toMatchObject({ completedSteps: 2, inFlightStep: 2, stepCount: 4 });
+      await deliver(ds, terminal, terminal);
+      await settle(ds);
+      expect(ledger.read(key)?.nonIdempotentSequence).toEqual(previous);
+      expect(observed).toEqual([0, 1, 2]);
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+    });
+
+    it('prefers the confirmed original final when feedback storage is busy', async () => {
+      const { ds, key, ledger } = incident('delayed_feedback');
+      initWorkerPool({ larkAppId: ds.larkAppId, sessionReply: sessionReplyMock, getSessionWorkingDir: () => '/tmp',
+        getActiveCount: () => 1, closeSession: vi.fn(), onTurnTerminal: persistTerminal } as any);
+      const { __testOnly_pumpFinalOutputHandoffs: pump } = await import('../src/core/worker-pool.js');
+      const { getTurnTerminalPersistenceHealth } = await import('../src/services/turn-completion-events.js');
+      const journal = outputDeliveryJournal(dataDir, ds.larkAppId);
+      journal.rememberImDeliveryTerminal({ sessionId: key.sessionId, turnId: key.turnId, chatId: ds.chatId,
+        senderOpenId: participant, historicalUnanswered: true, historicalWithoutBackground: true });
+      await getSkillFeedbackStore(dataDir);
+      const blocker = openDatabaseSyncOrThrow(join(dataDir, 'botmux-feedback.sqlite'));
+      blocker.exec('BEGIN IMMEDIATE');
+      const first = pump();
+      let second: Promise<void> | undefined;
+      try {
+        await vi.waitFor(() => expect(getTurnTerminalPersistenceHealth().pending).toBeGreaterThan(0));
+        await ledger.execute(key, 'final', 'confirmed original reply', async () => 'om_provider_ack');
+        expect(ledger.readFinalForAttempt(key)?.messageId).toBe('om_provider_ack');
+        second = pump();
+      } finally {
+        blocker.exec('ROLLBACK');
+        blocker.close();
+        await first;
+        await second;
+      }
+      await pump();
+      const db = openDatabaseSyncOrThrow(join(dataDir, 'botmux-feedback.sqlite'), { readOnly: true });
+      try {
+        expect(db.prepare('SELECT status FROM turn_terminals WHERE bot_app_id=? AND session_id=? AND turn_id=?')
+          .get(ds.larkAppId, key.sessionId, key.turnId)).toMatchObject({ status: 'completed' });
+      } finally { db.close(); }
+      expect(finished).toMatchObject([{ turnId: key.turnId, terminalStatus: 'completed' }]);
+    });
+
+    it('uses the existing missing-reply notice with the recovery switch absent', async () => {
+      const { ds, key, terminal } = incident('default_off', false);
+      await deliver(ds, terminal);
+      await settle(ds);
+      expect(readEvidence).not.toHaveBeenCalled();
+      expect(selectSummary).not.toHaveBeenCalled();
+      expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(),
+        t('worker.required_reply_missing'), 'text', ds.larkAppId, key.turnId,
+        expect.objectContaining({ replyTarget: original }));
+    });
   });
 
   it('waits for background zero before reporting an empty required reply', async () => {
@@ -676,6 +1194,205 @@ describe('independent turn terminal receipt', () => {
     expect(requests).toEqual(asked ? [{ type: 'away_summary_focus', turnId: 'om_turn_away' }] : []);
     // Nothing goes on the card until the CLI writes the recap.
     expect(insertCardElements).not.toHaveBeenCalled();
+  });
+
+  it('takes a raised hand down only when a later auxiliary result of that turn resolves its blocker', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_blocked';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 1_000;
+      const observed = (messageId: string, taskDelivery: 'blocked' | 'result', responseKind: 'final' | 'auxiliary', sentAtMs: number) => deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId, responseKind, deliveryKind: 'current_session_send',
+        taskDelivery, sentAtMs, previewText: '权限已补，迁移跑完',
+      });
+      await observed('om_block', 'blocked', 'final', at);
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ at, messageId: 'om_block' });
+      ds.agentAttention = { kind: 'blocked', reason: '缺权限', at, source: 'agent', turnId };
+      await observed('om_final', 'result', 'final', at + 1);
+      expect(ds.agentAttention).toBeDefined();
+      await observed('om_result', 'result', 'auxiliary', at + 2);
+      expect(ds.agentAttention).toBeUndefined();
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ resolvedBy: 'om_result' });
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('takes the hand down when the turn-end marker catch-up finds the resolving result', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    const markers = join(dataDir, 'turn-sends', 'sid-terminal-receipt.jsonl');
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_blocked_catchup';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 1_000;
+      ds.agentAttention = { kind: 'blocked', reason: '缺权限', at, source: 'agent', turnId };
+      mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
+      writeFileSync(markers, [
+        { messageId: 'om_block', sentAtMs: at, responseKind: 'final', taskDelivery: 'blocked' },
+        { messageId: 'om_result', sentAtMs: at + 1, responseKind: 'auxiliary', taskDelivery: 'result', previewText: '权限已补' },
+      ].map(m => JSON.stringify({ turnId, deliveryKind: 'current_session_send', ...m })).join('\n'));
+      await deliver(ds, terminalMsg(turnId));
+      await settle(ds);
+      await vi.waitFor(() => expect(ds.agentAttention).toBeUndefined());
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ messageId: 'om_block', resolvedBy: 'om_result' });
+    } finally {
+      rmSync(markers, { force: true });
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('takes the ack down without DONE when a required-reply turn ends blocked', async () => {
+    const ds = makeDs();
+    const turnId = 'om_required_blocked';
+    bindLarkTurn(ds, turnId, 'om_original_topic');
+    const appId = ds.larkAppId;
+    const sessionId = ds.session.sessionId;
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    outputDeliveryJournal(dataDir, appId).rememberSink(sessionId, turnId, {
+      kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_original_topic' } },
+      chatId: ds.chatId, chatType: ds.chatType, answerRequired: true,
+    });
+    // `botmux send --attention --response-kind final`: the ledger holds the final, the marker says it is a blocker.
+    await new TurnSendLedger(dataDir).execute({ larkAppId: appId, sessionId, turnId, dispatchAttempt: 2 },
+      'final', 'attention', async () => 'om_block');
+    ds.pendingAckReactions = [{ messageId: turnId, reactionId: 'rid_blocked' }];
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    await deliver(ds, {
+      type: 'explicit_reply_observed', turnId, messageId: 'om_block', responseKind: 'final',
+      deliveryKind: 'current_session_send', taskDelivery: 'blocked', sentAtMs: Date.now(), dispatchAttempt: 2,
+    });
+    await deliver(ds, terminalMsg(turnId, { dispatchAttempt: 2 }));
+    await settle(ds);
+    await vi.waitFor(() => expect(removeReaction).toHaveBeenCalledWith(appId, turnId, 'rid_blocked'));
+    expect(addReaction).not.toHaveBeenCalledWith(appId, turnId, expect.anything());
+  });
+
+  it('does not clear a newer turn raised hand when an older turn blocker resolves', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const oldTurn = 'om_turn_old_block';
+      const newTurn = 'om_turn_new_block';
+      bindLarkTurn(ds, oldTurn);
+      bindLarkTurn(ds, newTurn);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 2_000;
+      const observed = (turnId: string, messageId: string, taskDelivery: 'blocked' | 'result', responseKind: 'final' | 'auxiliary', sentAtMs: number) => deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId, responseKind, deliveryKind: 'current_session_send',
+        taskDelivery, sentAtMs, previewText: '权限已补，迁移跑完',
+      });
+      // The old turn raises and resolves its own blocker, taking its hand down.
+      await observed(oldTurn, 'om_old_block', 'blocked', 'final', at);
+      ds.agentAttention = { kind: 'blocked', reason: 'old needs permission', at, source: 'agent', turnId: oldTurn };
+      await observed(oldTurn, 'om_old_result', 'result', 'auxiliary', at + 2);
+      expect(ds.agentAttention).toBeUndefined();
+      // The single agentAttention slot now belongs to a newer turn; a replayed
+      // old-turn result must not clear the newer hand (cross-turn guard).
+      ds.agentAttention = { kind: 'blocked', reason: 'new turn still blocked', at: at + 3, source: 'agent', turnId: newTurn };
+      await observed(oldTurn, 'om_old_result', 'result', 'auxiliary', at + 2);
+      expect(ds.agentAttention).toMatchObject({ source: 'agent', turnId: newTurn, reason: 'new turn still blocked' });
+      // The new turn's own blocker then resolves and clears its hand.
+      await observed(newTurn, 'om_new_block', 'blocked', 'final', at + 4);
+      await observed(newTurn, 'om_new_result', 'result', 'auxiliary', at + 5);
+      expect(ds.agentAttention).toBeUndefined();
+      expect(ds.session.turnDeliveryBlocks?.[newTurn]).toMatchObject({ resolvedBy: 'om_new_result' });
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('human acknowledgement does not make a late blocked-turn final delivered', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_human_then_late_final';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 2_000;
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_block', dispatchAttempt: 1,
+        sentAtMs: at, responseKind: 'final', deliveryKind: 'current_session_send',
+        taskDelivery: 'blocked', previewText: '仍缺权限',
+      });
+      await deliver(ds, terminalMsg(turnId, { dispatchAttempt: 1 }));
+      await vi.waitFor(() => expect(ds.session.lastTurn).toMatchObject({
+        turnId, dispatchAttempt: 1, outcome: 'no_output', errorCode: 'task_blocked',
+      }));
+      expect(noteHumanTurnBlockResolved(ds, 'om_human', at + 1_000, turnId)).toBe(true);
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_late_final', dispatchAttempt: 1,
+        responseKind: 'final', terminalCarrier: 'standard_reply_card',
+      });
+      expect(ds.session.turnDeliveryBlocks?.[turnId]).toMatchObject({ resolvedByHuman: true });
+      expect(ds.session.lastTurn?.outcome).toBe('no_output');
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('does not clear a newer attempt hand when an older attempt result resolves', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_attempt_hand';
+      bindLarkTurn(ds, turnId);
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      const at = Date.now() - 2_000;
+      const observed = (messageId: string, taskDelivery: 'blocked' | 'result', dispatchAttempt: number, sentAtMs: number) => deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId, dispatchAttempt, sentAtMs,
+        responseKind: taskDelivery === 'blocked' ? 'final' : 'auxiliary', deliveryKind: 'current_session_send',
+        taskDelivery, previewText: taskDelivery === 'blocked' ? '新 attempt 仍缺权限' : '权限已补',
+      });
+      await observed('om_block_1', 'blocked', 1, at);
+      await observed('om_result_1', 'result', 1, at + 1);
+      await observed('om_block_2', 'blocked', 2, at + 2);
+      ds.agentAttention = {
+        kind: 'blocked', reason: '新 attempt 仍缺权限', at: at + 2,
+        source: 'agent', turnId, dispatchAttempt: 2,
+      };
+      await observed('om_result_1_replay', 'result', 1, at + 3);
+      expect(ds.agentAttention).toMatchObject({ turnId, dispatchAttempt: 2 });
+      await observed('om_result_2', 'result', 2, at + 4);
+      expect(ds.agentAttention).toBeUndefined();
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
+  });
+
+  it('a delivered newer attempt clears the same turn older live hand', async () => {
+    vi.mocked(getSession).mockReturnValue({ status: 'active' } as any);
+    try {
+      const ds = makeDs();
+      const turnId = 'om_turn_attempt_delivered';
+      bindLarkTurn(ds, turnId);
+      await new TurnSendLedger(dataDir).execute(
+        { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId, dispatchAttempt: 2 },
+        'final', 'new attempt answer', async () => 'om_final_attempt_2',
+      );
+      __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_block_attempt_1', dispatchAttempt: 1,
+        responseKind: 'final', deliveryKind: 'current_session_send', taskDelivery: 'blocked', sentAtMs: Date.now(),
+      });
+      ds.agentAttention = {
+        kind: 'blocked', reason: '旧 attempt 缺权限', at: Date.now(), source: 'agent', turnId, dispatchAttempt: 1,
+      };
+      await deliver(ds, {
+        type: 'explicit_reply_observed', turnId, messageId: 'om_final_attempt_2', dispatchAttempt: 2,
+        responseKind: 'final', deliveryKind: 'current_session_send', terminalCarrier: 'standard_reply_card',
+      });
+      await deliver(ds, terminalMsg(turnId, { dispatchAttempt: 2 }));
+      await settle(ds);
+      await vi.waitFor(() => expect(ds.session.lastTurn).toMatchObject({ dispatchAttempt: 2, outcome: 'delivered' }));
+      expect(ds.agentAttention).toBeUndefined();
+    } finally {
+      vi.mocked(getSession).mockReturnValue(undefined);
+    }
   });
 
   it('broadcasts a committed recap revocation through the active-session registry', () => {

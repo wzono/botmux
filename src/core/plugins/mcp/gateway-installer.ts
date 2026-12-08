@@ -1,13 +1,30 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parse as parseToml } from 'smol-toml';
 import type { CliAdapter, McpGatewayInstallSpec } from '../../../adapters/cli/types.js';
-import { atomicWriteFileSync } from '../../../utils/atomic-write.js';
+import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import {
+  QODER_DEFAULT_DIR_NAME,
+  canonicalizeParentPreservingLeaf,
+  resolveQoderHome,
+} from '../../../services/qoder-paths.js';
 import { readMaterializedPlugin } from '../materializer.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import {
@@ -20,6 +37,7 @@ import { effectiveMcpGatewayMaxToolTimeoutMs } from './runtime-options.js';
 
 const GATEWAY_START = '# >>> botmux mcp gateway';
 const GATEWAY_END = '# <<< botmux mcp gateway';
+const MAX_MCP_JSON_BYTES = 1024 * 1024;
 
 export interface GatewayEntryReport {
   cliId: string;
@@ -35,17 +53,14 @@ export interface GatewayEntry {
 }
 
 export function defaultGatewayEntry(): GatewayEntry {
-  // Canonicalize $HOME: on a symlinked-home host (/home/u → /data00/home/u) the
-  // lexical path is written into the CLI's MCP config, but the file sandbox binds
-  // only CANONICAL exec dirs — the lexical /home/u prefix doesn't exist in the
-  // bwrap root, so codex/opencode's `botmux mcp serve` launch fails with
-  // "No such file or directory" and MCP startup aborts. realpath the home root
-  // so the command path lands on a bound dir. Same file off-sandbox, so it's a
-  // safe no-op on non-symlinked hosts.
+  // Data roots may be canonical; executable entries retain their command name.
   let home = homedir();
   try { home = realpathSync(home); } catch { /* keep lexical if unresolvable */ }
+  const envBin = process.env.BOTMUX_BIN_PATH?.trim();
+  const command = envBin ? (envBin.includes('/') || envBin.includes('\\') ? resolve(envBin) : envBin)
+    : join(home, '.botmux', 'bin', 'botmux');
   return {
-    command: process.env.BOTMUX_BIN_PATH ?? join(home, '.botmux', 'bin', 'botmux'),
+    command,
     args: ['mcp', 'serve'],
     maxToolTimeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(readGlobalConfig().mcpGatewayMaxToolTimeoutMs),
   };
@@ -278,12 +293,73 @@ interface JsonConfigSnapshot {
   raw: string | undefined;
 }
 
+/**
+ * Safely read a CLI MCP JSON config without following a leaf symlink, blocking
+ * on a FIFO/pipe, or reading an unbounded device/file into host memory.
+ * Returns `undefined` only when the leaf path truly does not exist (`ENOENT`).
+ */
+function readSafeRegularJsonFileSync(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    const posixFlags = process.platform === 'win32'
+      ? 0
+      : ((fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0));
+    fd = openSync(path, (fsConstants?.O_RDONLY ?? 0) | posixFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') return undefined;
+    if (code === 'ELOOP' || code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_MCP_JSON_BYTES) {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_MCP_JSON_BYTES) {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function assertSafeJsonWriteTarget(path: string): void {
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return;
+    throw err;
+  }
+}
+
 function readJsonConfigSnapshot(path: string, allowEmpty = false): JsonConfigSnapshot {
-  if (!existsSync(path)) return { data: {}, raw: undefined };
-  const raw = readFileSync(path, 'utf-8');
+  const raw = readSafeRegularJsonFileSync(path);
+  if (raw === undefined) return { data: {}, raw: undefined };
   const text = raw.replace(/^\uFEFF/, '');
   if (allowEmpty && text.trim() === '') return { data: {}, raw };
-  const parsed = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Never forward raw V8 SyntaxError snippets (which quote file contents).
+    throw new Error('invalid_cli_mcp_json_config');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_cli_mcp_json_config');
   return { data: parsed as Record<string, unknown>, raw };
 }
@@ -322,6 +398,21 @@ function antigravityGatewayJsonValue(entry: GatewayEntry): Record<string, unknow
   };
 }
 
+function atomcodeGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
+  return {
+    args: entry.args,
+    command: entry.command,
+    disabled: false,
+    env: {
+      // AtomCode inherits the owning CLI process env into stdio MCP children.
+      // Keep forwarded session/socket keys unset here so standalone runs stay clean
+      // while managed Botmux sessions inherit the live gateway env automatically.
+      [MCP_GATEWAY_OWNER_ENV]: '1',
+    },
+    timeout_ms: effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs),
+  };
+}
+
 function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
   const data = parseJsonConfig(path);
   const servers = data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers)
@@ -330,45 +421,374 @@ function ensureClaudeEntry(path: string, entry: GatewayEntry): boolean {
   const desired = gatewayJsonValue(entry);
   if (JSON.stringify(servers.botmux) === JSON.stringify(desired)) return false;
   data.mcpServers = { ...servers, botmux: desired };
+  assertSafeJsonWriteTarget(path);
   mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  atomicWriteFileSync(path, `${JSON.stringify(data, null, 2)}\n`, {
+    mode: 0o600,
+    followTargetSymlink: false,
+  });
   return true;
 }
 
-function antigravityServers(data: Record<string, unknown>): Record<string, unknown> {
+function managedJsonServers(data: Record<string, unknown>): Record<string, unknown> {
   if (data.mcpServers !== undefined && (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers))) {
     throw new Error('invalid_cli_mcp_json_config');
   }
   return (data.mcpServers as Record<string, unknown> | undefined) ?? {};
 }
 
-function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
-  // agy's initial migration creates a 0-byte `~/.gemini/config/mcp_config.json`
-  // that `agy mcp list/add` itself treats as empty `{}`; accept whitespace-only
-  // files while still rejecting malformed non-empty JSON or non-object servers.
-  const desired = antigravityGatewayJsonValue(entry);
-  // agy rewrites the whole file too and does not participate in Botmux's lock.
+interface ManagedJsonFileTarget {
+  /** Read/stat path; on Linux this is anchored through the opened directory fd. */
+  ioPath: string;
+  /** Ensure the caller-visible directory still names the directory opened for I/O. */
+  verifyCurrentDirectory(): void;
+  /** Commit without resolving a potentially replaced parent path when anchored. */
+  write(body: string): void;
+}
+
+function ensureManagedJsonServerEntry(
+  path: string,
+  desired: Record<string, unknown>,
+  target?: ManagedJsonFileTarget,
+): boolean {
+  const ioPath = target?.ioPath ?? path;
+  // Both agy (initial migration) and atomcode accept a 0-byte / whitespace-only
+  // config as empty `{}`; accept whitespace-only files while still rejecting
+  // malformed non-empty JSON, JSONC comments, or non-object `mcpServers`.
+  // The CLI may also rewrite the whole file without participating in Botmux's lock.
   // Discard a stale merge when the pre-rename read observes an external write;
   // after bounded conflicts, warn without overwriting the user's latest file.
-  // This is BEST-EFFORT, not no-clobber CAS: an agy rename landing after the
-  // final comparison can still be replaced (concurrent agy writers race the
+  // This is BEST-EFFORT, not no-clobber CAS: an external rename landing after the
+  // final comparison can still be replaced (concurrent CLI writers race the
   // same way). A strict guarantee requires a shared writer/locking protocol.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = readJsonConfigSnapshot(path, true);
-    const servers = antigravityServers(before.data);
+    target?.verifyCurrentDirectory();
+    const before = readJsonConfigSnapshot(ioPath, true);
+    const servers = managedJsonServers(before.data);
     if (isDeepStrictEqual(servers.botmux, desired)) return false;
     const next = {
       ...before.data,
       mcpServers: { ...servers, botmux: desired },
     };
-    const beforeWrite = readJsonConfigSnapshot(path, true);
-    antigravityServers(beforeWrite.data);
+    const beforeWrite = readJsonConfigSnapshot(ioPath, true);
+    managedJsonServers(beforeWrite.data);
     if (beforeWrite.raw !== before.raw) continue;
-    mkdirSync(dirname(path), { recursive: true });
-    atomicWriteFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    target?.verifyCurrentDirectory();
+    assertSafeJsonWriteTarget(ioPath);
+    const body = `${JSON.stringify(next, null, 2)}\n`;
+    if (target) {
+      target.write(body);
+      // A pinned write is confined to the old directory even if its public path
+      // was swapped; report that handoff as unsafe instead of claiming success.
+      target.verifyCurrentDirectory();
+    } else {
+      mkdirSync(dirname(path), { recursive: true });
+      atomicWriteFileSync(path, body, {
+        mode: 0o600,
+        followTargetSymlink: false,
+      });
+    }
     return true;
   }
   throw new Error('cli_mcp_json_config_changed');
+}
+
+function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
+  return ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
+}
+
+function assertNotSymlinkAtomcodeConfigDir(dirPath: string): boolean {
+  const normalized = resolve(dirPath);
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink()) throw new Error('cli_mcp_json_unsafe_file');
+    if (!st.isDirectory()) throw new Error('invalid_cli_mcp_json_config');
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+interface PinnedAtomcodeConfigDirectory {
+  /** Canonical directory, or `/proc/self/fd/<fd>` when Linux anchoring is available. */
+  ioDir: string;
+  /** Only descriptor-anchored commits are safe against a public parent swap. */
+  canCommitSafely: boolean;
+  verifyCurrentDirectory(): void;
+  write(body: string): void;
+  release(): void;
+}
+
+function sameFileIdentity(
+  left: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+  right: Pick<import('node:fs').Stats, 'dev' | 'ino'>,
+): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+/**
+ * Open the real ATOMCODE_HOME leaf once, then keep all gateway I/O on that inode.
+ * Linux procfs provides full parent-swap resistance. Without that anchor, an exact
+ * existing entry may still be inspected, but a needed write fails before lock/temp
+ * creation: Node/Bun expose no portable renameat/openat, and path revalidation
+ * alone cannot prevent a victim write between the final check and rename.
+ */
+function openAtomcodeConfigDirectory(normalizedDir: string, leafName: string): PinnedAtomcodeConfigDirectory {
+  let fd: number | undefined;
+  try {
+    const flags = (fsConstants?.O_RDONLY ?? 0)
+      | (process.platform === 'win32' ? 0 : (fsConstants?.O_DIRECTORY ?? 0))
+      | (process.platform === 'win32' ? 0 : (fsConstants?.O_NOFOLLOW ?? 0));
+    try {
+      fd = openSync(normalizedDir, flags);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'EMLINK') {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+      throw error;
+    }
+
+    const opened = fstatSync(fd);
+    if (!opened.isDirectory()) throw new Error('invalid_cli_mcp_json_config');
+    const canonicalDir = realpathSync(normalizedDir);
+    if (!sameFileIdentity(opened, statSync(canonicalDir))) {
+      throw new Error('cli_mcp_json_unsafe_file');
+    }
+
+    let ioDir = canonicalDir;
+    let anchored = false;
+    if (process.platform === 'linux') {
+      const candidate = `/proc/self/fd/${fd}`;
+      try {
+        if (sameFileIdentity(opened, statSync(candidate))) {
+          ioDir = candidate;
+          anchored = true;
+        }
+      } catch {
+        // Minimal/chrooted Linux without procfs uses the revalidation fallback.
+      }
+    }
+
+    const verifyCurrentDirectory = (): void => {
+      let current: import('node:fs').Stats;
+      try {
+        current = lstatSync(normalizedDir);
+      } catch {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+      if (current.isSymbolicLink() || !current.isDirectory() || !sameFileIdentity(opened, current)) {
+        throw new Error('cli_mcp_json_unsafe_file');
+      }
+    };
+
+    return {
+      ioDir,
+      canCommitSafely: anchored,
+      verifyCurrentDirectory,
+      write(body: string): void {
+        if (!anchored || fd === undefined) throw new Error('cli_mcp_json_unsafe_file');
+        atomicWriteFileAtSync(fd, leafName, body, { mode: 0o600, followTargetSymlink: false });
+      },
+      release(): void {
+        if (fd !== undefined) {
+          try { closeSync(fd); } catch { /* best effort */ }
+          fd = undefined;
+        }
+      },
+    };
+  } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    throw error;
+  }
+}
+
+function ensureAtomcodeEntry(path: string, entry: GatewayEntry): boolean {
+  const normalized = resolve(path);
+  const dir = dirname(normalized);
+  const leafName = basename(normalized);
+  // Refuse symlinked ATOMCODE_HOME config dir or mcp.json BEFORE creating dirs or lock files.
+  const dirExists = assertNotSymlinkAtomcodeConfigDir(dir);
+  assertSafeJsonWriteTarget(normalized);
+  if (!dirExists) {
+    mkdirSync(dir, { recursive: true });
+    assertNotSymlinkAtomcodeConfigDir(dir);
+  }
+
+  const pinned = openAtomcodeConfigDirectory(dir, leafName);
+  try {
+    const ioPath = join(pinned.ioDir, leafName);
+    const desired = atomcodeGatewayJsonValue(entry);
+    // Fast read-only pre-check: the directory fd is readable even on a read-only
+    // mount, and no lock file is created when the desired entry is already exact.
+    const precheck = readJsonConfigSnapshot(ioPath, true);
+    if (precheck.raw !== undefined) {
+      const servers = managedJsonServers(precheck.data);
+      if (isDeepStrictEqual(servers.botmux, desired)) {
+        pinned.verifyCurrentDirectory();
+        return false;
+      }
+    }
+    // A needed commit without a directory-fd anchor is unsafe even with repeated
+    // path checks. Refuse before creating a lock or temporary file.
+    if (!pinned.canCommitSafely) throw new Error('cli_mcp_json_unsafe_file');
+    // Opening through either spelling of a symlinked parent reaches the same
+    // directory entry; the lock therefore remains shared without dereferencing
+    // an ATOMCODE_HOME leaf or depending on process-local fd numbers.
+    const lockTarget = join(pinned.ioDir, leafName);
+    return withFileLockSync(lockTarget, () => ensureManagedJsonServerEntry(normalized, desired, {
+      ioPath,
+      verifyCurrentDirectory: pinned.verifyCurrentDirectory,
+      write: body => pinned.write(body),
+    }));
+  } finally {
+    pinned.release();
+  }
+}
+
+function qoderGatewayJsonValue(entry: GatewayEntry): Record<string, unknown> {
+  return {
+    command: entry.command,
+    args: entry.args,
+    timeout: effectiveMcpGatewayMaxToolTimeoutMs(entry.maxToolTimeoutMs),
+    env: {
+      [MCP_GATEWAY_OWNER_ENV]: '1',
+      // Qoder expands `${VAR:-}` from the owning CLI process environment when
+      // starting a stdio MCP server; empty defaults keep standalone runs valid.
+      ...Object.fromEntries(MCP_GATEWAY_FORWARDED_ENV_KEYS.map(key => [key, `\${${key}:-}`])),
+    },
+  };
+}
+
+function assertNotSymlinkQoderConfigDir(dirPath: string): boolean {
+  const normalized = resolve(dirPath);
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink()) throw new Error('qoder_mcp_config_symlink_refused');
+    if (!st.isDirectory()) throw new Error('invalid_cli_mcp_json_config');
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function assertNotSymlinkQoderConfigFile(path: string): boolean {
+  const normalized = resolve(path);
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink()) throw new Error('qoder_mcp_config_symlink_refused');
+    if (!st.isFile()) throw new Error('invalid_cli_mcp_json_config');
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function assertNotSymlinkConfig(path: string): boolean {
+  const normalized = resolve(path);
+  const dirExists = assertNotSymlinkQoderConfigDir(dirname(normalized));
+  if (!dirExists) return false;
+  return assertNotSymlinkQoderConfigFile(normalized);
+}
+
+function readQoderJsonConfigSnapshot(path: string): JsonConfigSnapshot {
+  const normalized = resolve(path);
+  if (!assertNotSymlinkConfig(normalized)) return { data: {}, raw: undefined };
+  let fd: number;
+  try {
+    const posixFlags = process.platform === 'win32'
+      ? 0
+      : ((fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0));
+    fd = openSync(normalized, (fsConstants?.O_RDONLY ?? 0) | posixFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { data: {}, raw: undefined };
+    if (code === 'ELOOP') throw new Error('qoder_mcp_config_symlink_refused');
+    throw err;
+  }
+  let raw: string;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_MCP_JSON_BYTES) throw new Error('invalid_cli_mcp_json_config');
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_MCP_JSON_BYTES) throw new Error('invalid_cli_mcp_json_config');
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    raw = Buffer.concat(chunks, total).toString('utf-8');
+  } finally {
+    closeSync(fd);
+  }
+  const text = raw.replace(/^\uFEFF/, '');
+  if (text.trim() === '') return { data: {}, raw };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('invalid_cli_mcp_json_config');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('invalid_cli_mcp_json_config');
+  }
+  return { data: parsed as Record<string, unknown>, raw };
+}
+
+function qoderServers(data: Record<string, unknown>): Record<string, unknown> {
+  if (data.mcpServers !== undefined && (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers))) {
+    throw new Error('invalid_cli_mcp_json_config');
+  }
+  return (data.mcpServers as Record<string, unknown> | undefined) ?? {};
+}
+
+function ensureQoderEntry(path: string, entry: GatewayEntry): boolean {
+  const normalized = resolve(path);
+  const dir = dirname(normalized);
+  // Refuse symlinked config dir or settings.json BEFORE creating dirs or lock files.
+  assertNotSymlinkConfig(normalized);
+  const desired = qoderGatewayJsonValue(entry);
+  // Fast read-only pre-check: avoid creating a lock file (or failing on a
+  // read-only mount) when settings.json already carries the exact entry.
+  const precheck = readQoderJsonConfigSnapshot(normalized);
+  if (precheck.raw !== undefined) {
+    const servers = qoderServers(precheck.data);
+    if (isDeepStrictEqual(servers.botmux, desired)) return false;
+  }
+  mkdirSync(dir, { recursive: true });
+  assertNotSymlinkQoderConfigDir(dir);
+  // Canonicalize only the parent directory for the lock target (preserving leaf)
+  // so symlinked-$HOME callers and canonicalized runners share one lock file.
+  const lockTarget = join(canonicalizeParentPreservingLeaf(dir), basename(normalized));
+  return withFileLockSync(lockTarget, () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = readQoderJsonConfigSnapshot(normalized);
+      const servers = qoderServers(before.data);
+      if (isDeepStrictEqual(servers.botmux, desired)) return false;
+      const next = {
+        ...before.data,
+        mcpServers: { ...servers, botmux: desired },
+      };
+      const beforeWrite = readQoderJsonConfigSnapshot(normalized);
+      qoderServers(beforeWrite.data);
+      if (beforeWrite.raw !== before.raw) continue;
+      assertNotSymlinkConfig(normalized);
+      atomicWriteFileSync(normalized, `${JSON.stringify(next, null, 2)}\n`, {
+        mode: 0o600,
+        followTargetSymlink: false,
+      });
+      return true;
+    }
+    throw new Error('cli_mcp_json_config_changed');
+  });
 }
 
 function isOwnedJsonEntry(value: unknown): boolean {
@@ -378,7 +798,11 @@ function isOwnedJsonEntry(value: unknown): boolean {
     && (env as Record<string, unknown>)[MCP_GATEWAY_OWNER_ENV] === '1';
 }
 
-function isOwnedAntigravityEntry(value: unknown): boolean {
+function isOwnedEnabledJsonEntry(value: unknown): boolean {
+  return isOwnedJsonEntry(value) && (value as Record<string, unknown>).disabled !== true;
+}
+
+function isOwnedQoderEntry(value: unknown): boolean {
   return isOwnedJsonEntry(value) && (value as Record<string, unknown>).disabled !== true;
 }
 
@@ -405,6 +829,12 @@ export function ensureGatewayEntry(
       case 'antigravity-json':
         changed = ensureAntigravityEntry(path, entry);
         break;
+      case 'atomcode-json':
+        changed = ensureAtomcodeEntry(path, entry);
+        break;
+      case 'qoder-json':
+        changed = ensureQoderEntry(path, entry);
+        break;
       default: {
         const _exhaustive: never = spec.format;
         throw new Error(`unsupported_mcp_gateway_format:${String(_exhaustive)}`);
@@ -428,23 +858,42 @@ export function inspectGatewayEntry(
   if (!spec) return { cliId: adapter.id, state: 'adapter-required' };
   const path = configPath(spec);
   try {
-    if (!existsSync(path)) return { cliId: adapter.id, state: 'absent', configPath: path };
     let configured: boolean;
     switch (spec.format) {
       case 'codex-toml':
+        if (!existsSync(path)) return { cliId: adapter.id, state: 'absent', configPath: path };
         configured = hasCodexBotmuxTable(readFileSync(path, 'utf-8'));
         break;
       case 'claude-json': {
-        const data = parseJsonConfig(path);
-        const servers = data.mcpServers;
+        const snap = readJsonConfigSnapshot(path);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = snap.data.mcpServers;
         configured = !!servers && typeof servers === 'object' && !Array.isArray(servers)
           && isOwnedJsonEntry((servers as Record<string, unknown>).botmux);
         break;
       }
       case 'antigravity-json': {
-        const data = parseJsonConfig(path, true);
-        const servers = antigravityServers(data);
-        configured = isOwnedAntigravityEntry(servers.botmux);
+        const snap = readJsonConfigSnapshot(path, true);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = managedJsonServers(snap.data);
+        configured = isOwnedEnabledJsonEntry(servers.botmux);
+        break;
+      }
+      case 'atomcode-json': {
+        if (!assertNotSymlinkAtomcodeConfigDir(dirname(resolve(path)))) {
+          return { cliId: adapter.id, state: 'absent', configPath: path };
+        }
+        const snap = readJsonConfigSnapshot(path, true);
+        if (snap.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = managedJsonServers(snap.data);
+        configured = isOwnedEnabledJsonEntry(servers.botmux);
+        break;
+      }
+      case 'qoder-json': {
+        const snapshot = readQoderJsonConfigSnapshot(path);
+        if (snapshot.raw === undefined) return { cliId: adapter.id, state: 'absent', configPath: path };
+        const servers = qoderServers(snapshot.data);
+        configured = isOwnedQoderEntry(servers.botmux);
         break;
       }
       default: {
@@ -484,12 +933,15 @@ function frozenAcpGatewayEntry(env: NodeJS.ProcessEnv): GatewayEntry {
     const raw = env[MCP_GATEWAY_INSTALL_ENTRY_ENV];
     if (!raw) return defaultGatewayEntry();
     const parsed = JSON.parse(raw) as Partial<GatewayEntry>;
-    if (typeof parsed.command !== 'string' || !parsed.command
-      || !Array.isArray(parsed.args) || !parsed.args.every(arg => typeof arg === 'string')) {
+    const command = typeof parsed.command === 'string' ? parsed.command.trim() : '';
+    if (!command || !isAbsolute(command)
+      || !Array.isArray(parsed.args)
+      || parsed.args.length === 0
+      || !parsed.args.every(arg => typeof arg === 'string' && arg.length > 0)) {
       return defaultGatewayEntry();
     }
     return {
-      command: parsed.command,
+      command,
       args: [...parsed.args],
       maxToolTimeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(parsed.maxToolTimeoutMs),
     };
@@ -550,4 +1002,135 @@ export function ensureEffectiveHomeGatewayEntry(
       warning: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+function resolveAtomcodeGatewayConfigPath(env: NodeJS.ProcessEnv): string | undefined {
+  // Mirror atomcodeDataDir + native atomcode: preserve literal whitespace in
+  // non-blank HOME, expand exact `~` and leading `~/`, and never write to relative paths.
+  const effectiveHome = env.HOME?.trim() ? env.HOME : homedir();
+  const configured = env.ATOMCODE_HOME?.trim();
+  if (configured) {
+    if (configured === '~') {
+      return isAbsolute(effectiveHome) ? join(effectiveHome, 'mcp.json') : undefined;
+    }
+    if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
+      return isAbsolute(effectiveHome) ? join(effectiveHome, configured.slice(2), 'mcp.json') : undefined;
+    }
+    return isAbsolute(configured) ? join(configured, 'mcp.json') : undefined;
+  }
+  return isAbsolute(effectiveHome) ? join(effectiveHome, '.atomcode', 'mcp.json') : undefined;
+}
+
+/**
+ * Ensure `<ATOMCODE_HOME>/mcp.json` (or `<HOME>/.atomcode/mcp.json`) for a
+ * managed AtomCode launch environment before spawning or reattaching.
+ * Prefers the spawn-frozen gateway entry when present in `env`.
+ */
+export function ensureAtomcodeGatewayForEnv(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  const spec = adapter.mcpGateway;
+  if (!spec || spec.format !== 'atomcode-json') return undefined;
+  const targetPath = resolveAtomcodeGatewayConfigPath(env);
+  if (!targetPath) return undefined;
+  const desiredEntry = entry ?? frozenAcpGatewayEntry(env);
+  return ensureGatewayEntry(
+    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
+    desiredEntry,
+  );
+}
+
+/**
+ * Ensure `<ATOMCODE_HOME>/mcp.json` before spawning an `atomcode acp` process
+ * when this session has an active Botmux MCP Gateway host (`REQUIRED=1`).
+ */
+export function ensureAtomcodeGatewayForAcpSession(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
+  return ensureAtomcodeGatewayForEnv(adapter, env, entry);
+}
+
+/**
+ * Resolve Qoder CLI's `settings.json` path from the supplied effective child
+ * environment: `<QODER_CONFIG_DIR>/settings.json` when `QODER_CONFIG_DIR` is
+ * non-blank, otherwise `<HOME>/.qoder/settings.json`.
+ *
+ * Reads strictly from `env` (never resurrecting keys stripped from `process.env`
+ * by `envPolicy` or `envUnset`), rejects relative paths, and canonicalizes only
+ * the parent of `<QODER_CONFIG_DIR>` so symlinked `$HOME` hosts resolve
+ * consistently without dereferencing a symlinked config dir leaf.
+ */
+export function resolveQoderGatewayConfigPathForEnv(env: NodeJS.ProcessEnv): string | undefined {
+  // Mirror qoderConfigDir + ensureAtomcodeGatewayForEnv: read strictly from the
+  // supplied effective env (never resurrecting keys stripped from process.env by
+  // envPolicy or envUnset) and never write to relative paths.
+  const effectiveHome = resolveQoderHome(env);
+  const configured = env.QODER_CONFIG_DIR?.trim();
+  let dir: string;
+  if (configured) {
+    if (configured === '~') {
+      if (!isAbsolute(effectiveHome)) return undefined;
+      dir = effectiveHome;
+    } else if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
+      if (!isAbsolute(effectiveHome)) return undefined;
+      dir = resolve(effectiveHome, configured.slice(2));
+    } else {
+      if (!isAbsolute(configured)) return undefined;
+      dir = configured;
+    }
+  } else {
+    if (!isAbsolute(effectiveHome)) return undefined;
+    dir = join(effectiveHome, QODER_DEFAULT_DIR_NAME);
+  }
+  return join(canonicalizeParentPreservingLeaf(dir), 'settings.json');
+}
+
+/**
+ * Ensure `<QODER_CONFIG_DIR>/settings.json` (or `<HOME>/.qoder/settings.json`)
+ * for a managed Qoder CLI launch environment before spawning or reattaching.
+ * Reads strictly from `env` (never resurrecting stripped `process.env` keys),
+ * rejects relative paths, preserves symlink fail-closed semantics, and prefers
+ * the spawn-frozen gateway entry when present in `env`.
+ */
+export function ensureQoderGatewayForEnv(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  const spec = adapter.mcpGateway;
+  if (!spec || spec.format !== 'qoder-json') return undefined;
+  const targetPath = resolveQoderGatewayConfigPathForEnv(env);
+  if (!targetPath) return undefined;
+  const desiredEntry = entry ?? frozenAcpGatewayEntry(env);
+  return ensureGatewayEntry(
+    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
+    desiredEntry,
+  );
+}
+
+/**
+ * Per-native-ACP-child-spawn reconcile for the long-lived Qoder runner.
+ *
+ * The runner keeps one framed process but releases its idle `qodercli --acp`
+ * child after `idleTimeoutMs` (default 120s) and rebuilds it with
+ * `session/resume` on the next turn; a connection can also be rebuilt after a
+ * transport failure. Each fresh native child re-reads `settings.json`, so the
+ * gateway entry must be reconciled immediately before every spawn — a single
+ * pre-runner install cannot cover an entry deleted externally or a first
+ * install that warned and failed. Only acts while the worker froze a live MCP
+ * gateway host for this session (`BOTMUX_MCP_GATEWAY_REQUIRED=1`), and reuses
+ * the frozen install entry so the rebuilt config matches the worker's.
+ */
+export function ensureQoderGatewayForAcpSession(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  entry?: GatewayEntry,
+): GatewayEntryReport | undefined {
+  if (env[MCP_GATEWAY_REQUIRED_ENV] !== '1') return undefined;
+  return ensureQoderGatewayForEnv(adapter, env, entry);
 }

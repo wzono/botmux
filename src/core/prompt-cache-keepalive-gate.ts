@@ -42,6 +42,10 @@ export interface PromptCacheKeepaliveWriteProbe {
   bareShell: boolean;
   /** Any queued or in-flight user message, raw input, injection or rename. */
   inputPending: boolean;
+  /** Framed stdin runner (e.g. Qoder CLI ACP) has no interactive TUI composer
+   *  draft hazard; once the runtime safety gates above pass, skip TUI screen
+   *  composer probing. */
+  runnerFramedInput?: boolean;
   /** Current viewport as cells, box drawing kept; undefined when this backend
    *  has no authoritative screen. */
   screen?: readonly ScreenRow[];
@@ -112,9 +116,10 @@ export function promptCacheKeepaliveRefusal(probe: PromptCacheKeepaliveWriteProb
   if (probe.tuiPromptOpen) return 'tui_prompt_open';
   if (probe.bareShell) return 'bare_shell';
   if (probe.inputPending) return 'input_pending';
+  if (probe.runnerFramedInput === true) return undefined;
   if (probe.cliId === 'codex') {
     if (!probe.codexInputState) return 'no_screen_evidence';
-    const state = codexNativeComposerState(probe.codexInputState);
+    const state = codexNativeComposerState(probe.codexInputState, { allowCodex0146Hints: true });
     if (state === 'draft') return 'composer_not_empty';
     return state === 'empty' ? undefined : 'prompt_not_framed';
   }
@@ -162,7 +167,7 @@ const NEVER = /(?!)/;
  *  (rewind, /model, /resume, AskUserQuestion, …); the input box's own footer
  *  never says this. Read from the last few rows only. */
 const SELECTOR_FOOTER = /\b(?:Enter|Esc|Space|Tab) to (?:select|continue|confirm|cancel|exit|go back|toggle|submit|navigate|save|use)\b|↑\s*\/\s*↓ to (?:navigate|select)/i;
-function screenShowsSelectorFooter(text: string): boolean {
+export function screenShowsSelectorFooter(text: string): boolean {
   return text.split('\n').filter(line => line.trim()).slice(-4).some(line => SELECTOR_FOOTER.test(line));
 }
 

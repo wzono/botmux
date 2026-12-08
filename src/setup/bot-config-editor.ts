@@ -61,6 +61,10 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '33': 'codem',
   '34': 'zcode',
   '35': 'doubao',
+  '36': 'nca',
+  '37': 'atomcode',
+  '38': 'codebuddy',
+  '39': 'qodercli',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));
@@ -248,6 +252,8 @@ export interface BotConfigEditInput {
   autoAvoidApproval?: string;
   /** AI 在后台盯长任务时将等待进展收进折叠区（默认 OFF；仅 true 落盘）。 */
   foldBackgroundUpdates?: string;
+  /** 实时卡片标题优先展示手动重命名或 CLI 自动总结的会话标题（默认 OFF；仅 true 落盘）。 */
+  streamingCardAutoTitle?: string;
   /** UI 语言：zh 或 en；'-' 或 null 清空。 */
   lang?: string | null;
 }
@@ -495,6 +501,7 @@ export const CLONE_IDENTITY_KEYS = [
   'brand',
   'allowedUsers',
   'ownerOpenId',
+  'ownerUnionId',
 ] as const;
 
 const CLONE_LAUNCH_MODE_KEYS = [
@@ -739,6 +746,8 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
   applyOptionalBoolean(out, 'autoAvoidApproval', input.autoAvoidApproval, true);
   // 折叠后台等待进展默认 OFF → 只把显式 true 落盘。
   applyOptionalBoolean(out, 'foldBackgroundUpdates', input.foldBackgroundUpdates, false);
+  // 实时卡片自动总结标题默认 OFF → 只把显式 true 落盘。
+  applyOptionalBoolean(out, 'streamingCardAutoTitle', input.streamingCardAutoTitle, false);
 
   if (input.lang !== undefined) {
     if (input.lang === null || input.lang.trim() === '-') {

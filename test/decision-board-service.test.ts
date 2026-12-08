@@ -7,10 +7,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DecisionBoardService, boardErrorStatus, type DecisionBoardServiceDeps } from '../src/core/decision-board/service.js';
-import type { StewardConfig } from '../src/core/decision-board/model.js';
+import {
+  formatBatchEcho,
+  formatBatchEchoCard,
+  splitEchoText,
+  type BatchMessageEntry,
+  type StewardConfig,
+} from '../src/core/decision-board/model.js';
 import type { ChatLookupResult } from '../src/core/decision-board/chat-lookup.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { decisionBoardDbPath } from '../src/services/decision-board-store.js';
+import { parseBoardArgs } from '../src/cli/board-command.js';
 
 const APP = 'cli_steward';
 const PNG_B64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 7]).toString('base64');
@@ -22,6 +29,8 @@ let delivered: Array<Parameters<DecisionBoardServiceDeps['deliver']>[0]>;
 let deliverImpl: DecisionBoardServiceDeps['deliver'];
 /** 假的查群：默认每个群都查得到，群名 = 「群名-<chatId>」；用例里按需改。 */
 let lookupImpl: (chatId: string) => Promise<ChatLookupResult>;
+let bannerImpl: DecisionBoardServiceDeps['banner'];
+let dashboardOrigin: string | undefined;
 let lookups: string[];
 /** 每次查群收到的截止时间（一条命令里几个群共用一份）。 */
 let deadlines: number[];
@@ -36,18 +45,20 @@ beforeEach(() => {
   lookups = [];
   deadlines = [];
   lookupImpl = async chatId => ({ ok: true, chatId, appId: APP, name: `群名-${chatId}` });
+  bannerImpl = ({ batchId, count }) => `收到 ${count} 项（#${batchId}）`;
+  dashboardOrigin = 'https://dash.example';
   service = new DecisionBoardService({
     dataDir: dir,
     larkAppId: () => APP,
     steward: () => steward,
     locale: () => locale,
     brand: () => 'feishu',
-    dashboardOrigin: () => 'https://dash.example',
+    dashboardOrigin: () => dashboardOrigin,
     ownerOpenId: () => 'ou_owner',
     ownerName: async () => '主人',
     timeZone: () => 'UTC',
     batchAttachmentsDir: batchId => join(dir, 'attachments', `board-${batchId}`),
-    banner: ({ batchId, count }) => `收到 ${count} 项（#${batchId}）`,
+    banner: input => bannerImpl(input),
     deliver: input => deliverImpl(input),
     log: () => {},
     lookupChat: (chatId, opts) => { lookups.push(chatId); deadlines.push(opts.deadline); return lookupImpl(chatId); },
@@ -65,6 +76,24 @@ async function addDecideItem(title = 'PR #1 合不合') {
   }, { sessionId: 'sess-1' }) as { item: { seq: number; rev: number } };
   return res.item;
 }
+
+it('透过管家 CLI 记录上报回执，owner 时间线仍可看到回执', async () => {
+  const item = await addDecideItem();
+  const store = service.store();
+  const before = store.detail(APP, item.seq)!;
+  store.markSeen(APP, item.seq, before.item.updatedAt);
+  const parsed = parseBoardArgs(['history', String(item.seq), '已报给 owner', '--receipt']);
+  if (!parsed.ok || parsed.help) throw new Error('invalid test receipt command');
+  const request = parsed.parsed.request;
+  await expect(service.cli({ ...request, handled: true }, { sessionId: 'steward-session' }))
+    .rejects.toMatchObject({ code: 'invalid_receipt' });
+  const result = await service.cli(request, { sessionId: 'steward-session' });
+  expect(result).toMatchObject({ seq: item.seq, handledDecisions: 0 });
+  expect(service.detail(item.seq, 'owner').events[0]).toMatchObject({
+    id: result.eventId, kind: 'receipt', actor: 'steward', text: '已报给 owner',
+  });
+  expect(store.listItems(APP, 'all')[0]).toMatchObject({ unseen: false, lastActivityAt: before.lastActivityAt });
+});
 
 describe('close in chat', () => {
   it.each(['zh', 'en'] as const)('仅关闭（%s）：记录本地化历史、清本项草稿和提示，重复请求与重启不重复记账，不投递', async language => {
@@ -96,14 +125,15 @@ describe('close in chat', () => {
     await service.redeliverUndelivered();
     expect(delivered).toEqual([]);
   });
-  it('rejects stale versions, wrong state and disabled steward without modifying anything', async () => {
+  it('rejects stale versions and disabled steward without modifying anything', async () => {
     const item = await addDecideItem();
     expect(() => service.closeInChat(item.seq, item.rev - 1, 'local')).toThrow();
     expect(service.detail(item.seq, 'owner').item.state).toBe('decide');
     service.store().updateItem(APP, item.seq, { state: 'active' });
-    expect(() => service.closeInChat(item.seq, item.rev + 1, 'local')).toThrow();
-    steward = undefined;
     expect(() => service.closeInChat(item.seq, item.rev, 'local')).toThrow();
+    expect(service.detail(item.seq, 'owner').item.state).toBe('active');
+    steward = undefined;
+    expect(() => service.closeInChat(item.seq, item.rev + 1, 'local')).toThrow();
     expect(delivered).toEqual([]);
   });
   it('管家把带草稿的事项置为 done：草稿收进历史、不再算待提交，迟到提交按草稿不在了拒绝且不建批次', async () => {
@@ -139,6 +169,62 @@ describe('close in chat', () => {
     expect(res).toMatchObject({ duplicate: false, item: { state: 'closed', rev: acceptRev + 1 } });
     expect(service.detail(item.seq, 'owner').draft).toBeUndefined();
     expect(service.store().listBatches(APP)).toEqual([]);
+  });
+
+  it.each([
+    ['decide', '本人关闭（无需再拍板）'],
+    ['accept', '本人关闭（无需再拍板）'],
+    ['active', '本人关闭（不再推进）'],
+    ['waiting', '本人关闭（不再推进）'],
+  ] as const)('%s 都可一键关闭，按原状态记默认事件且不创建批次或唤醒管家', async (state, history) => {
+    const item = await addDecideItem(state);
+    if (state !== 'decide') service.store().updateItem(APP, item.seq, { state, waitingOn: state === 'waiting' ? '外部依赖' : null }, 'steward');
+    const before = service.detail(item.seq, 'owner').item;
+    const result = service.closeInChat(item.seq, before.rev, 'local');
+    expect(result).toMatchObject({ duplicate: false, closedSeqs: [item.seq], item: { state: 'closed' } });
+    expect(result.item.waitingOn).toBeUndefined();
+    expect(service.detail(item.seq, 'owner').events[0]).toMatchObject({ actor: 'owner', kind: 'state', text: history });
+    expect(service.store().listBatches(APP)).toEqual([]);
+    expect(delivered).toEqual([]);
+  });
+
+  it('active 关闭可附简短原因；closeChildren 级联仍只直写存储，不投递', async () => {
+    const root = await addDecideItem('root');
+    service.store().updateItem(APP, root.seq, { state: 'active' }, 'steward');
+    const rootRev = service.store().getItem(APP, root.seq)!.rev;
+    const child = service.store().addItem(APP, { title: 'child', state: 'waiting', parentSeq: root.seq }, 'steward').item;
+    const grand = service.store().addItem(APP, { title: 'grand', state: 'active', parentSeq: child.seq }, 'steward').item;
+    const result = service.closeInChat(root.seq, rootRev, 'local', { reason: ' 方向变了 ', closeChildren: true });
+    expect(result.closedSeqs).toEqual([root.seq, child.seq, grand.seq]);
+    expect(service.detail(root.seq, 'owner').events[0]!.text).toBe('本人关闭（不再推进）；原因：方向变了');
+    expect(service.store().listBatches(APP)).toEqual([]);
+    expect(delivered).toEqual([]);
+  });
+});
+
+describe('分步骤服务与 owner 契约', () => {
+  it('CLI add/set 写步骤，show 给摘要，stepUpdates 局部推进，ownerDetail 同步透出并可清空', async () => {
+    const added = await service.cli({
+      action: 'add', title: '多步骤任务', noChat: '测试', steps: ['设计=done', '开发=active:实现中'],
+      stepsJson: undefined,
+    }, { sessionId: 'steward' });
+    const seq = (added.item as { seq: number }).seq;
+    // steps 与 stepsJson 互斥；上面 stepsJson: undefined 等同没传。
+    expect(added.item).toMatchObject({ steps: [{ label: '设计', status: 'done' }, { label: '开发', status: 'active', note: '实现中' }] });
+    const shown = await service.cli({ action: 'show', ref: String(seq) }, { sessionId: 'steward' });
+    expect(shown.stepSummary).toMatchObject({ completed: 1, total: 2, current: { label: '开发' } });
+    const updated = await service.cli({ action: 'set', ref: String(seq), stepUpdates: ['2=done', '验收=blocked'] }, { sessionId: 'steward' })
+      .catch((error: unknown) => error);
+    // 不存在的步骤不能让前面的局部更新落库。
+    expect(updated).toMatchObject({ code: 'step_not_found' });
+    expect(service.store().getItem(APP, seq)!.steps![1]!.status).toBe('active');
+    const advanced = await service.cli({ action: 'set', ref: String(seq), stepsJson: JSON.stringify([
+      { id: 'design', label: '设计', status: 'done' }, { id: 'impl', label: '开发', status: 'active' }, { label: '验收', status: 'pending' },
+    ]), stepUpdates: ['impl=done', '3=active'] }, { sessionId: 'steward' });
+    expect(advanced.item).toMatchObject({ steps: [{}, { id: 'impl', status: 'done' }, { status: 'active' }] });
+    expect(service.ownerDetail(seq).item.steps).toHaveLength(3);
+    const cleared = await service.cli({ action: 'set', ref: String(seq), clearSteps: true }, { sessionId: 'steward' });
+    expect(cleared.item).not.toHaveProperty('steps');
   });
 });
 
@@ -649,6 +735,13 @@ describe('提交与投递', () => {
       '收到 2 项（#1）\n\n#1 a（待拍板）\n选：A 合\n说明：\n合吧\n附图：1 张（见下方图片）\n\n#2 b（待拍板）\n选：未选\n说明：\n先别动',
     ]);
     expect(msg.announcement.texts.join('')).not.toContain('botmux board');
+    const card = JSON.parse(msg.announcement.card!);
+    const cardText = card.body.elements[0].content as string;
+    expect(card.schema).toBe('2.0');
+    expect(cardText).toContain('[#1 a](https://applink.feishu.cn/');
+    expect(cardText).toContain('[#2 b](https://applink.feishu.cn/');
+    expect(cardText).not.toMatch(/ https:\/\/applink\.feishu\.cn\//);
+    // 卡片只改群内展示；上面的原 prompt 逐项断言保持不动。
     expect(msg.announcement.images.map(i => i.path)).toEqual(msg.attachments.map(i => i.path));
     expect(msg.attachments).toHaveLength(1);
     expect(readFileSync(msg.attachments[0].path).toString('base64')).toBe(PNG_B64);
@@ -664,11 +757,52 @@ describe('提交与投递', () => {
     const d = service.putDraft(a.seq, 'owner', { choice: 'B', text: longText, baseRev: a.rev }).draft!;
     await service.submit({ author: 'owner', nonce: 'long', items: [{ seq: a.seq, draftUpdatedAt: d.updatedAt }] });
     const { texts } = delivered[0].announcement;
+    expect(delivered[0].announcement.card).toBeUndefined();
     expect(texts.length).toBeGreaterThan(1);
     for (const t of texts) expect(Buffer.byteLength(t, 'utf8')).toBeLessThanOrEqual(30 * 1024);
     const whole = texts.join('');
     expect(whole).toBe(`收到 1 项（#1）\n\n#1 长说明（待拍板）\n选：B 不合\n说明：\n${longText}`);
     expect(delivered[0].prompt).toContain(`说明：\n${longText}`);
+  });
+
+  it('纯文本已拆条时即使完整卡片能放下也不出卡，避免与后续段落重复', async () => {
+    // 卡片会把标题内部空白压成一行，纯文本则保留：两边测量的不是同一份字节数。
+    // 没有 Dashboard origin 时事项不带链接，正是这个反例需要的合法生产形状。
+    dashboardOrigin = undefined;
+    const title = `x${' '.repeat(198)}y`;
+    const entries: BatchMessageEntry[] = [];
+    const submitted: Array<{ seq: number; draftUpdatedAt: string }> = [];
+    for (let i = 0; i < 160; i++) {
+      const item = await addDecideItem(title);
+      const draft = service.putDraft(item.seq, 'owner', { choice: 'A', text: '', baseRev: item.rev }).draft!;
+      entries.push({ seq: item.seq, title, state: 'decide', choice: 'A', choiceLabel: '合', text: '', fileCount: 0 });
+      submitted.push({ seq: item.seq, draftUpdatedAt: draft.updatedAt });
+    }
+    const echo = { header: '收到 160 项（#1）', entries, locale: 'zh' as const };
+    const expectedTexts = splitEchoText(formatBatchEcho(echo));
+    expect(expectedTexts.length).toBeGreaterThan(1);
+    expect(formatBatchEchoCard(echo)).toBeDefined();
+
+    await service.submit({ author: 'owner', nonce: 'split-card-gate', items: submitted });
+
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.announcement.texts).toEqual(expectedTexts);
+    expect(delivered[0]!.announcement.card).toBeUndefined();
+  });
+
+  it('公告构造抛错也落 failed 并可重投，不留 dispatched 死行', async () => {
+    const a = await addDecideItem();
+    const d = service.putDraft(a.seq, 'owner', { choice: 'A', baseRev: a.rev }).draft!;
+    bannerImpl = () => { throw new Error('banner render failed'); };
+    const res = await service.submit({ author: 'owner', nonce: 'banner-error', items: [{ seq: a.seq, draftUpdatedAt: d.updatedAt }] });
+    expect(res.batch).toMatchObject({ delivery: 'failed', error: 'banner render failed' });
+    expect(service.store().getBatch(APP, res.batch.id)).toMatchObject({ delivery: 'failed', error: 'banner render failed' });
+    expect(delivered).toHaveLength(0);
+
+    bannerImpl = ({ batchId, count }) => `收到 ${count} 项（#${batchId}）`;
+    const retry = await service.redeliver(res.batch.id);
+    expect(retry.batch.delivery).toBe('delivered');
+    expect(delivered).toHaveLength(1);
   });
 
   it('管家没选群：批次落库但标为失败，补上群后重投成功', async () => {

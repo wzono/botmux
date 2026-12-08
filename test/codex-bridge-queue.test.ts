@@ -5,6 +5,7 @@ import {
   STRUCTURED_TASK_START_CORROBORATION_GRACE_MS,
   STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS,
   STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS,
+  preStartAttributionLeaseRemainingMs,
   selectStaleRestoredJournalTurns,
 } from '../src/services/codex-bridge-queue.js';
 import { buildBridgeSendMarkerContent, shouldSuppressBridgeEmit, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
@@ -2126,6 +2127,65 @@ describe('CodexBridgeQueue provisional task_started corroboration', () => {
   });
 });
 
+// PR #4766 seam: worker.observeAuthoritativeStructuredTurnStart's Antigravity
+// consumption receipt reads `turn.userUuid` and prefix-matches it against the
+// bound rollout path. The queue must therefore stamp the native user record
+// uuid on the observer turn (it previously only exposed nativeUserProof.uuid,
+// so the guard was unreachable in production even though the worker harness
+// test passed a hand-built turn carrying userUuid).
+describe('CodexBridgeQueue turn-start userUuid seam', () => {
+  it('stamps the path-prefixed native user uuid on the observer turn at start', () => {
+    const q = new CodexBridgeQueue(() => 1_000);
+    const observed: Array<{ turnId: string; dispatchAttempt?: number; userUuid?: string; exact?: boolean }> = [];
+    q.setTurnStartObserver((turn, evidence) => {
+      observed.push({
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+        userUuid: turn.userUuid,
+        exact: evidence?.exactUserInputMatch,
+      });
+    });
+    const transcriptPath = '/home/t/.gemini/antigravity-cli/brain/33333333-4444-5555-6666-777777777777/.system_generated/logs/transcript.jsonl';
+    q.mark('om_agy_next', 'SEAM_MARKER_4766', 1_000, 2);
+    q.ingest([
+      {
+        uuid: `${transcriptPath}:100`,
+        timestampMs: 2_000,
+        kind: 'user',
+        text: 'SEAM_MARKER_4766',
+        sourceSessionId: '33333333-4444-5555-6666-777777777777',
+      } as CodexBridgeEvent,
+    ]);
+    expect(observed).toHaveLength(1);
+    expect(observed[0]).toMatchObject({ turnId: 'om_agy_next', dispatchAttempt: 2, exact: true });
+    expect(observed[0]!.userUuid).toBe(`${transcriptPath}:100`);
+    // The exact guard in worker.ts: turn.userUuid.startsWith(`${codexBridgeRolloutPath}:`).
+    expect(observed[0]!.userUuid?.startsWith(`${transcriptPath}:`)).toBe(true);
+  });
+
+  it('stamps userUuid on provisional corroboration and authoritative rebind too', () => {
+    const q = new CodexBridgeQueue(() => 1_000);
+    const seen: string[] = [];
+    q.setTurnStartObserver(turn => seen.push(`${turn.turnId}:${turn.userUuid ?? '<none>'}`));
+    q.mark('om_prov', 'PROV_MARKER', 0);
+    q.ingest([startedEv('native-1', 's1', 100)]);
+    q.ingest([{ ...userEv('PROV_MARKER', '/tmp/agy/transcript.jsonl:7', 90_000), sourceTurnId: 'native-1' }]);
+    expect(seen).toContain('om_prov:/tmp/agy/transcript.jsonl:7');
+
+    const q2 = new CodexBridgeQueue(() => 1_000);
+    q2.mark('om_rebind', 'REBIND_MARKER', 0);
+    q2.ingest([{ ...userEv('REBIND_MARKER', '/tmp/agy/old.jsonl:3', 1_000) }]);
+    expect(q2.peek().find(t => t.turnId === 'om_rebind')?.userUuid).toBe('/tmp/agy/old.jsonl:3');
+    expect(q2.rebindStartedTurnToUser('om_rebind', {
+      ...userEv('REBIND_MARKER', '/tmp/agy/new.jsonl:9', 2_000),
+    } as CodexBridgeEvent)).toBe(true);
+    // Rebind mutates the same turn even when the observer does not re-fire
+    // (exact match and session unchanged); the worker's next observer read
+    // sees the rebound uuid.
+    expect(q2.peek().find(t => t.turnId === 'om_rebind')?.userUuid).toBe('/tmp/agy/new.jsonl:9');
+  });
+});
+
 // Pi persists input submitted while it is busy only when it dequeues it after
 // the current work, which can be minutes past the pre-start lease. The CLI's
 // own "accepted, queued" marker must keep the head; a settle that did not take
@@ -2284,5 +2344,43 @@ describe('selectStaleRestoredJournalTurns — cold-resume stale-turn retirement'
     ['new-generation mark without journal provenance', { started: true, restoredFromJournal: undefined }, 'retained'],
   ] as const)('keeps a %s', (_label, overrides) => {
     expect(selectStaleRestoredJournalTurns([turn(overrides)])).toEqual([]);
+  });
+});
+
+describe('preStartAttributionLeaseRemainingMs', () => {
+  const pending = { turnId: 't', started: false } as any;
+  const now = 10_000;
+
+  it('returns the remaining confirmed-submit attribution window', () => {
+    const turn = { ...pending, submitConfirmedAtMs: now - 3_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_START_GRACE_MS - 3_000);
+  });
+
+  it('returns the remaining unconfirmed attribution window', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000);
+  });
+
+  it('returns undefined after the lease expired', () => {
+    const turn = { ...pending, unconfirmedAttributionStartedAtMs: now - STRUCTURED_UNCONFIRMED_ATTRIBUTION_GRACE_MS - 1_000 };
+    expect(preStartAttributionLeaseRemainingMs(turn, now)).toBeUndefined();
+  });
+
+  it('takes the later of the verification and attribution windows', () => {
+    const turn = {
+      ...pending,
+      submitVerificationStartedAtMs: now - 1_000,
+      submitConfirmedAtMs: now,
+    };
+    expect(preStartAttributionLeaseRemainingMs(turn, now))
+      .toBe(STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS - 1_000);
+  });
+
+  it('does not report a lease for started, terminal or passed turns', () => {
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, started: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, finalText: 'done', submitConfirmedAtMs: now }, now)).toBeUndefined();
+    expect(preStartAttributionLeaseRemainingMs({ ...pending, passedBySuccessor: true, submitConfirmedAtMs: now }, now)).toBeUndefined();
   });
 });

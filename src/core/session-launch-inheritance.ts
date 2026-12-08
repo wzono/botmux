@@ -10,7 +10,8 @@ export function inheritSessionLaunchConfiguration(source: Session, target: Sessi
     'wrapperCli', 'cliLaunchMode', 'agentFrozen', 'cliLaunchSnapshot', 'backendType',
     'codexProfile', 'codexProfileHome', 'model', 'modelBackendVariant', 'reasoningEffort', 'serviceTier', 'quotaFallback',
     'sandbox', 'sandboxPaths', 'sandboxScratch', 'sandboxHidePaths',
-    'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'autoWorktreeFallbackDir',
+    'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
+    'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools', 'autoWorktreeFallbackDir',
     // 个人助理模式的归属是启动决定的一部分（cwd / CLI 数据目录 / 沙盒子树都跟着它）。
     'assistantOwnerOpenId',
   ] as const satisfies readonly (keyof Session)[];

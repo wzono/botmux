@@ -1,4 +1,5 @@
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
+import { QODER_STATIC_FALLBACK_MARKER } from '../../services/qoder-model-catalog.js';
 
 /**
  * 共享的 `xxx debug models` JSON 目录解析。
@@ -21,6 +22,12 @@ import { promisify } from 'node:util';
  */
 export interface DebugModelCapabilities {
   slug: string;
+  /** Human-readable label; slug remains the authoritative launch value. */
+  displayName?: string;
+  /** Retained name evidence when one launch value has conflicting labels. */
+  aliases?: string[];
+  /** False when named rows lack IDs, so name-to-ID uniqueness is unproven. */
+  nameAliasesComplete?: boolean;
   serviceTiers: string[];
   reasoningEfforts?: string[];
   /** Parsed for future default-selection UX; deliberately not sent to Dashboard clients yet. */
@@ -31,6 +38,39 @@ export interface DebugModelCapabilities {
     contextWindow: number;
     reasoningEfforts?: string[];
   }>;
+  /**
+   * Optional per-variant reasoning effort lists parsed from
+   * `business_metadata.variants` (`standard_key` / `max_key`) for structured
+   * remote runners whose models expose separate backend variants.
+   */
+  backendVariants?: {
+    standard?: { reasoningEfforts: string[] };
+    max?: { reasoningEfforts: string[] };
+  };
+}
+
+function variantEfforts(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value
+      .map(level => (typeof level === 'object' && level !== null ? (level as { effort?: unknown }).effort : level))
+      .filter(isCodexReasoningEffort)
+    : [];
+}
+
+function parseBackendVariants(metadata: unknown): DebugModelCapabilities['backendVariants'] {
+  const variants = typeof metadata === 'object' && metadata !== null
+    ? (metadata as { variants?: unknown }).variants
+    : undefined;
+  if (typeof variants !== 'object' || variants === null) return undefined;
+  const record = variants as Record<string, unknown>;
+  const out: NonNullable<DebugModelCapabilities['backendVariants']> = {};
+  if (typeof record.standard_key === 'string' && record.standard_key) {
+    out.standard = { reasoningEfforts: variantEfforts(record.standard_supported_reasoning_levels) };
+  }
+  if (typeof record.max_key === 'string' && record.max_key) {
+    out.max = { reasoningEfforts: variantEfforts(record.max_supported_reasoning_levels) };
+  }
+  return out.standard || out.max ? out : undefined;
 }
 
 export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapabilities[] {
@@ -88,12 +128,14 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
       contextVariants.push({ id, contextWindow: capacity as number,
         ...(efforts ? { reasoningEfforts: efforts } : {}) });
     }
+    const backendVariants = parseBackendVariants(record.business_metadata);
     capabilities.push({
       slug,
       serviceTiers,
       ...(contextWindow ? { contextWindow } : {}),
       ...(contextVariants.length ? { contextVariants } : {}),
       ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+      ...(backendVariants ? { backendVariants } : {}),
       ...(isCodexReasoningEffort(record.default_reasoning_level)
         ? { defaultReasoningEffort: record.default_reasoning_level }
         : {}),
@@ -162,5 +204,10 @@ export async function detectModelCapabilitiesViaExec(
 export function capabilitySlugs(
   catalog: readonly DebugModelCapabilities[] | null | undefined,
 ): readonly string[] | null {
-  return catalog?.map(model => model.slug) ?? null;
+  if (!catalog) return null;
+  const slugs = catalog.map(model => model.slug);
+  if ((catalog as unknown as Record<string, unknown>)[QODER_STATIC_FALLBACK_MARKER] === true) {
+    Object.defineProperty(slugs, QODER_STATIC_FALLBACK_MARKER, { value: true, enumerable: false });
+  }
+  return slugs;
 }

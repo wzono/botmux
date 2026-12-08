@@ -11,8 +11,10 @@ import {
   BotsJsonStaleSnapshotError,
   writeBotsJsonAtomic,
   readBotsJsonOrEmpty,
+  readConfiguredBotCount,
   mutateBotsJsonAtomic,
 } from '../src/setup/bots-store.js';
+import { validateBotConfigEntries } from '../src/setup/bots-config-validation.js';
 import { persistRenamedBotName } from '../src/services/bot-name-sync.js';
 
 let tmpDir: string;
@@ -25,6 +27,22 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
+});
+
+describe('protectedResultTools setup validation', () => {
+  const entry = { larkAppId: 'cli_protected', larkAppSecret: 'synthetic', sandbox: true, protectedResults: true };
+  it('accepts the same explicit tool map as the daemon parser', () => {
+    expect(validateBotConfigEntries([{ ...entry,
+      protectedResultTools: { 'data-plugin': ['query', 'export.v1'] } }])).toEqual({ ok: true, count: 1 });
+  });
+  it.each([
+    { protectedResults: false, protectedResultTools: { 'data-plugin': ['query'] } },
+    { protectedResultTools: { 'data-plugin': [] } },
+    { protectedResultTools: { 'bad/plugin': ['query'] } },
+    { protectedResultTools: { 'data-plugin': ['*'] } },
+  ])('rejects malformed isolation configuration before daemon startup: %j', change => {
+    expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
+  });
 });
 
 describe('writeBotsJsonAtomic', () => {
@@ -168,5 +186,66 @@ describe('readBotsJsonOrEmpty', () => {
   it('returns parsed array when file is valid', () => {
     writeBotsJsonAtomic(botsPath, [{ larkAppId: 'a', larkAppSecret: 's' }, { larkAppId: 'b', larkAppSecret: 's' }], null);
     expect(readBotsJsonOrEmpty(botsPath).map((b: any) => b.larkAppId)).toEqual(['a', 'b']);
+  });
+
+  it('returns [] on non-array JSON while mutateBotsJsonAtomic fails closed without overwriting it', () => {
+    for (const raw of ['{}', '"corrupt-string"', '123']) {
+      writeFileSync(botsPath, raw);
+      expect(readBotsJsonOrEmpty(botsPath)).toEqual([]);
+      expect(() => mutateBotsJsonAtomic(botsPath, prev => ({ bots: prev, result: null })))
+        .toThrow('must contain a JSON array');
+      expect(readFileSync(botsPath, 'utf-8')).toBe(raw);
+    }
+  });
+});
+
+describe('readConfiguredBotCount', () => {
+  it('distinguishes missing/empty (0), configured (N), and corrupt/invalid (null)', () => {
+    expect(readConfiguredBotCount(botsPath)).toBe(0);
+
+    writeFileSync(botsPath, '[]');
+    expect(readConfiguredBotCount(botsPath)).toBe(0);
+
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'local_ok', apiOnly: true, localIdentity: true }]));
+    expect(readConfiguredBotCount(botsPath)).toBe(1);
+
+    writeFileSync(botsPath, '{ broken');
+    expect(readConfiguredBotCount(botsPath)).toBeNull();
+
+    writeFileSync(botsPath, '{}');
+    expect(readConfiguredBotCount(botsPath)).toBeNull();
+
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_missing_secret' }]));
+    expect(readConfiguredBotCount(botsPath)).toBeNull();
+
+    // Full loader parity: reject malformed daemon-loader fields and still count activationPending / retired rows.
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_a', larkAppSecret: 's', sandboxNetwork: 'false' }]));
+    expect(readConfiguredBotCount(botsPath)).toBeNull();
+
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_a', larkAppSecret: 's', mojo: { localDaemon: 'false' } }]));
+    expect(readConfiguredBotCount(botsPath)).toBeNull();
+
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_pending', larkAppSecret: 's', activationPending: true }]));
+    expect(readConfiguredBotCount(botsPath)).toBe(1);
+
+    writeFileSync(botsPath, JSON.stringify([{ larkAppId: 'cli_retired', larkAppSecret: 's', cliId: 'gemini' }]));
+    expect(readConfiguredBotCount(botsPath)).toBe(1);
+
+    // Roster validation must retain cliId/backendType; dropping them falsely
+    // rejects a pool that the real daemon loader accepts.
+    writeFileSync(botsPath, JSON.stringify([{
+      larkAppId: 'cli_codex_pool',
+      larkAppSecret: 's',
+      cliId: 'codex',
+      backendType: 'tmux',
+      codexInstancePool: {
+        enabled: true,
+        scope: 'ordinary-feishu',
+        strategy: 'random',
+        defaultInstanceId: 'default',
+        instances: [{ id: 'default', codexHome: join(tmpDir, 'codex-default') }],
+      },
+    }]));
+    expect(readConfiguredBotCount(botsPath)).toBe(1);
   });
 });

@@ -32,6 +32,11 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async (openId: string) => bytedcliJwts.get(openId) ?? null),
   beginBytedcliLogin: (openId: string) => beginBytedcliLogin(openId),
+  bytedcliHomeFor: (openId: string) => join(tmpdir(), 'mock-bytedcli-home', openId),
+  bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
+  parseEnvelope: () => null,
+  serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
 const larkHomes = new Map<string, string>();
 const resolveLarkCliHomeForTurn = vi.fn(async (openId: string) => larkHomes.get(openId) ?? null);
@@ -532,5 +537,25 @@ describe('union_id lookup sharing', () => {
     const out = await publish(config, ALICE, 'om_fresh');
     expect(fresh).toEqual([ALICE]);
     expect(out.find(o => o.tool === 'lark-cli')?.state).toBe('unavailable');
+  });
+});
+
+
+describe('machine authorization revocation during publication', () => {
+  it.each(['proven', undefined] as const)('does not publish an in-flight credential after its person epoch changes (%s)', async storageModel => {
+    const { recordPerson } = await import('../src/services/person-directory.js');
+    const { bumpCliAuthEpoch } = await import('../src/services/cli-auth-epoch.js');
+    const { recallProvenIdentityContent } = await import('../src/core/cli-identity.js');
+    const sender = 'ou_machine_revoke_overlap', union = 'on_machine_revoke_overlap';
+    unionIds.set(sender, union);
+    recordPerson(APP, sender, union);
+    grantResponse = async () => { bumpCliAuthEpoch(union); return granted('bytedcli'); };
+    const outcomes = await publishTurnCliIdentity({
+      botConfig: botConfig({ enabled: true, tools: ['bytedcli'], credentialSource: 'platform' }),
+      sessionDataDir: dir, sessionId: SESSION, senderOpenId: sender, turnId: 'revoke-overlap', storageModel,
+    });
+    expect(outcomes.every(outcome => outcome.state === 'off')).toBe(true);
+    expect(recallProvenIdentityContent(dir, SESSION, 'revoke-overlap', 'bytedcli')).toBeUndefined();
+    expect(existsSync(sessionIdentityPath(dir, SESSION, 'bytedcli'))).toBe(false);
   });
 });

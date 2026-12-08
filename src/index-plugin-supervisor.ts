@@ -5,18 +5,22 @@ import { createHash } from 'node:crypto';
 import { FleetSupervisor, pidAlive } from './core/fleet-supervisor.js';
 import { withFileLock } from './utils/file-lock.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
-import { isLinuxZombie, readDurableProcessIdentity } from './utils/process-identity.js';
+import { isLinuxZombie, readFleetDurableProcessIdentity } from './utils/process-identity.js';
 import { scrubExternalMemberEnv } from './utils/child-env.js';
+import { scrubSessionTempEnv } from './core/session-temp.js';
 import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
 import { moveSupervisorIntoFleetScope } from './core/fleet-scope.js';
+import { resolvePluginServiceRuntime } from './core/plugins/service-runtime.js';
 import { botmuxHome } from './core/plugins/paths.js';
 import {
   pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
   readPluginSupervisorDesired, readPluginSupervisorState, type PluginServiceSpec,
+  PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
 } from './core/plugins/supervisor-store.js';
 
 installStdioEpipeGuard();
 scrubExternalMemberEnv(process.env);
+scrubSessionTempEnv(process.env);
 delete process.env.BUN_BE_BUN;
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -48,10 +52,10 @@ async function reapOrphans(): Promise<void> {
   for (const proc of readPluginSupervisorState()?.procs ?? []) {
     const alive = () => pidAlive(proc.pid) && !isLinuxZombie(proc.pid);
     if (!alive()) continue;
-    const identity = readDurableProcessIdentity(proc.pid);
+    const identity = readFleetDurableProcessIdentity(proc.pid, proc.processStart);
     if (!proc.processStart || !identity) throw new Error(`plugin_supervisor_orphan_identity_unknown:${proc.name}:${proc.pid}`);
     if (identity !== proc.processStart) continue; // stale row, never signal a recycled PID
-    const same = () => readDurableProcessIdentity(proc.pid) === proc.processStart;
+    const same = () => readFleetDurableProcessIdentity(proc.pid, proc.processStart) === proc.processStart;
     try { process.kill(proc.pid, 'SIGTERM'); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
     }
@@ -82,6 +86,7 @@ async function main(): Promise<void> {
     const supervisor = new FleetSupervisor({
       statePath: pluginSupervisorStatePath(), distDir: '', cwd: botmuxHome(),
       daemonEnv: { ...process.env }, logDir: join(pluginSupervisorDir(), 'logs'),
+      resolveExternalSpec: spec => resolvePluginServiceRuntime(spec as PluginServiceSpec),
     });
     // The lifetime owner lock above already excludes a second live owner.
     if (!supervisor.start([])) throw new Error('plugin_supervisor_state_owned_by_live_supervisor');
@@ -93,7 +98,11 @@ async function main(): Promise<void> {
     const watches = new Map<string, { fingerprint: string; changedAt?: number }>();
     let revision = '';
     const acknowledge = (value: string, error?: string) => atomicWriteFileSync(pluginSupervisorResultPath(), JSON.stringify({
-      revision: value, pid: process.pid, processStart: readDurableProcessIdentity(process.pid), ...(error ? { error } : {}),
+      revision: value, pid: process.pid, processStart: readFleetDurableProcessIdentity(process.pid),
+      capabilities: [
+        PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+        PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+      ], ...(error ? { error } : {}),
     }), { mode: 0o600, followTargetSymlink: false });
     acknowledge('');
     try {
@@ -155,8 +164,9 @@ async function main(): Promise<void> {
         await delay(250);
       }
     } finally {
-      process.removeListener('SIGTERM', requestShutdown);
-      process.removeListener('SIGINT', requestShutdown);
+      // Keep both handlers installed through stopAll, owner-lock release and
+      // process exit. A repeated signal must stay a no-op instead of reverting
+      // to the default action and abandoning durable cleanup halfway through.
       await supervisor.stopAll();
     }
   }, { maxWaitMs: 1_000 });

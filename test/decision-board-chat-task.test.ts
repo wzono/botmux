@@ -6,17 +6,21 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   aggregateChatTaskState,
+  chatTaskScopeKey,
   formatTaskNotice,
+  formatTaskNoticeCard,
   itemChatIds,
+  itemChatScopes,
   itemTaskHint,
   stewardUpdatedAt,
   taskHintForChat,
+  TASK_HINT_LABELS,
   TASK_NOTICE_MAX_ENTRIES,
   type ChatSessionProbe,
   type ChatTaskState,
   type TaskNoticeEntry,
 } from '../src/core/decision-board/chat-task.js';
-import { ChatTaskReader, PEER_ROW_CACHE_MS, peerSessions, type ChatSessionRef } from '../src/core/decision-board/chat-task-reader.js';
+import { chatSessionRefFromSession, ChatTaskReader, PEER_ROW_CACHE_MS, peerSessions, type ChatSessionRef } from '../src/core/decision-board/chat-task-reader.js';
 import type { SessionTaskFacts } from '../src/core/session-task-status.js';
 import type { BoardLink } from '../src/core/decision-board/model.js';
 
@@ -107,6 +111,28 @@ describe('群状态合成', () => {
     expect(itemChatIds({ primaryChat: 'oc_a' }, links, 'oc_steward')).toEqual(['oc_a', 'oc_b']);
     expect(itemChatIds({ primaryChat: 'oc_b' }, links)).toEqual(['oc_b', 'oc_steward']);
   });
+
+  it('thread 关联投影成独立话题作用域，chat-only 仍保留整群作用域', () => {
+    const links = [
+      { kind: 'thread', ref: 'oc_dispatch/omt_a' },
+      { kind: 'thread', ref: 'oc_dispatch/omt_b' },
+      { kind: 'thread', ref: 'oc_dispatch/omt_a' },
+      { kind: 'chat', ref: 'oc_other' },
+    ] as BoardLink[];
+    const scopes = itemChatScopes({}, links, 'oc_steward');
+    expect(scopes).toEqual([
+      { chatId: 'oc_dispatch', threadId: 'omt_a' },
+      { chatId: 'oc_dispatch', threadId: 'omt_b' },
+      { chatId: 'oc_other' },
+    ]);
+    expect(scopes.map(chatTaskScopeKey)).toEqual(['oc_dispatch/omt_a', 'oc_dispatch/omt_b', 'oc_other']);
+    expect(itemChatScopes({ primaryChat: 'oc_dispatch' }, links)).toEqual([
+      { chatId: 'oc_dispatch' },
+      { chatId: 'oc_dispatch', threadId: 'omt_a' },
+      { chatId: 'oc_dispatch', threadId: 'omt_b' },
+      { chatId: 'oc_other' },
+    ]);
+  });
 });
 
 describe('子任务提示', () => {
@@ -154,9 +180,45 @@ describe('子任务提示', () => {
     expect(many).toHaveLength(TASK_NOTICE_MAX_ENTRIES + 2);
     expect(many.at(-1)).toBe('另有 3 条，见看板。');
   });
+
+  it('提醒卡片：标题与群名可扫读、链接不裸贴，特殊字符转义且支持英文和无链接', () => {
+    const link = 'https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&item=1';
+    const make = (seq: number): TaskNoticeEntry => ({
+      seq, title: `事项 [${seq}]`, chatText: '修登录群 (线上)', link,
+      hint: { ...taskHintForChat(del, 0)!, summary: '修好了 *核心* 流程' },
+    });
+    const card = JSON.parse(formatTaskNoticeCard([make(1)], 'zh')!);
+    const content = card.body.elements[0].content as string;
+    expect(card.header.title.content).toContain('1');
+    const reason = `${TASK_HINT_LABELS.zh.task_delivered}（修登录群 \\(线上\\)）：修好了 \\*核心\\* 流程`;
+    expect(content).toBe(`[#1 事项 \\[1\\]](${link}) — ${reason}`);
+    expect(content).not.toContain(` ${link}`);
+    expect(card.body.elements[1].content).toMatch(/^<font color='grey'>.+<\/font>$/);
+
+    const en = JSON.parse(formatTaskNoticeCard([{ ...make(2), link: undefined }], 'en')!);
+    expect(en.header.title.content).toContain('1');
+    expect(en.body.elements[0].content).toContain('#2 事项 \\[2\\]');
+    expect(en.body.elements[0].content).toContain(TASK_HINT_LABELS.en.task_delivered);
+    expect(en.body.elements[0].content).not.toContain('](');
+
+    const many = JSON.parse(formatTaskNoticeCard(Array.from({ length: TASK_NOTICE_MAX_ENTRIES + 2 }, (_, i) => make(i + 1)), 'zh')!);
+    const lines = (many.body.elements[0].content as string).split('\n');
+    expect(many.header.title.content).toContain(String(TASK_NOTICE_MAX_ENTRIES + 2));
+    expect(lines).toHaveLength(TASK_NOTICE_MAX_ENTRIES + 1);
+    expect(lines.at(-1)).toContain('2');
+  });
 });
 
 describe('读关联群的会话', () => {
+  it('daemon 的 Session 清单投影保留原生话题和关闭时刻', () => {
+    expect(chatSessionRefFromSession({
+      sessionId: 'worker-a', status: 'active', larkThreadId: 'omt_a', closedAt: new Date(T).toISOString(),
+    }, 'cli_worker')).toEqual({ sessionId: 'worker-a', larkAppId: 'cli_worker', status: 'active', threadId: 'omt_a', closedAt: T });
+    expect(chatSessionRefFromSession({ sessionId: 'legacy', status: 'active' }, 'cli_worker')).toEqual({
+      sessionId: 'legacy', larkAppId: 'cli_worker', status: 'active',
+    });
+  });
+
   // 源码结构护栏(K2)：daemon 闭包里的 configured bot 过滤没有可调用入口，行为测试够不到；
   // 钉住源码接线，守的是「已从本机配置移除的 bot 不参与群状态探测」这条不变量。
   it('其他 bot 的会话只看本机配置着的 bot；读不到配置时不过滤', () => {
@@ -216,6 +278,32 @@ describe('读关联群的会话', () => {
     expect(Object.fromEntries([...states].map(([k, v]) => [k, v.kind]))).toEqual({
       oc_a: 'delivered', oc_b: 'working', oc_c: 'unreadable', oc_d: 'unreadable', oc_e: 'unreadable', oc_f: 'closed', oc_g: 'no_session',
     });
+  });
+
+  it('同一 chat 下按 larkThreadId 隔离话题，缺 thread 的旧会话只参与 chat-only 聚合', async () => {
+    const { r } = reader({
+      sessions: {
+        oc_dispatch: [
+          { sessionId: 'worker-a', larkAppId: 'cli_other', status: 'active', threadId: 'omt_a' },
+          { sessionId: 'worker-b', larkAppId: 'cli_other', status: 'active', threadId: 'omt_b' },
+          { sessionId: 'legacy', larkAppId: 'cli_other', status: 'active' },
+        ],
+      },
+      peers: {
+        'cli_other:worker-a': delivered(T + MIN, 'turn-a', 'A 结果'),
+        'cli_other:worker-b': delivered(T + 2 * MIN, 'turn-b', 'B 结果'),
+        'cli_other:legacy': delivered(T + 3 * MIN, 'turn-legacy', '旧群级结果'),
+      },
+    });
+    const states = await r.read([
+      { chatId: 'oc_dispatch', threadId: 'omt_a' },
+      { chatId: 'oc_dispatch', threadId: 'omt_b' },
+      'oc_dispatch',
+    ]);
+    expect(states.get('oc_dispatch/omt_a')).toMatchObject({ chatId: 'oc_dispatch', threadId: 'omt_a', sessionId: 'worker-a', summary: 'A 结果', ref: 'turn-a' });
+    expect(states.get('oc_dispatch/omt_b')).toMatchObject({ chatId: 'oc_dispatch', threadId: 'omt_b', sessionId: 'worker-b', summary: 'B 结果', ref: 'turn-b' });
+    expect(states.get('oc_dispatch')).toMatchObject({ chatId: 'oc_dispatch', sessionId: 'legacy', summary: '旧群级结果', ref: 'turn-legacy' });
+    expect(states.get('oc_dispatch')?.threadId).toBeUndefined();
   });
 
   it('会话清单读不到：每个群都是「读不到」，不是「没有会话」', async () => {

@@ -12,6 +12,7 @@ import { hasAskForm, parseAskFormValues } from './ask-form.js';
 import { randomUUID } from 'node:crypto';
 
 import { logger } from '../utils/logger.js';
+import { dashboardEventBus } from './dashboard-events.js';
 import { gateHumanDecisionAttempt } from './human-decision-store.js';
 import {
   askKeyFor,
@@ -28,10 +29,12 @@ import type {
   CreateAskInput,
   PendingAsk,
 } from './ask-types.js';
-import { AskDispatchError } from './ask-types.js';
+import { AskDispatchError, nativeGatewayExecutionEndedResult } from './ask-types.js';
+import type { NativeGatewayAnswerAction } from './native-gateway-contract.js';
 import { supportsAskCustomInput, parseAskCustomFields } from './ask-custom-input.js';
 import { askChoiceProblem, splitAskTexts } from './ask-choice.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY } from './ask-hook/types.js';
+import { allowsTaskOwnerAnswer, type AskOwnerBinding } from './ask-owner-answer.js';
 
 /** Origins for which restart-resume + durable handoff are enabled. Only a
  *  caller that has a reconnecting claimant after a daemon restart may persist:
@@ -84,6 +87,9 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
    * reattachByRequest for the two sub-cases (awaiting click / stashed answer).
    */
   dormant?: boolean;
+  /** Runtime-only fence captured by the daemon for hook permission cards.
+   *  Restored dormant cards deliberately have no such live execution proof. */
+  permissionOriginIsCurrent?: () => boolean;
   /** Durable handoff: a terminal result that arrived while dormant, held until
    *  the reconnecting hook claims it. */
   answeredResult?: AskResult;
@@ -110,6 +116,27 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
 
 const pending = new Map<string, InternalPending>();
 let dispatcher: AskCardDispatcher | null = null;
+
+/** The row predicate and the event payload deliberately use the same pending-set
+ *  derivation. Never toggle the boolean per ask: two permission cards can overlap
+ *  on one session, so settling one must not clear the other's needs-you signal. */
+function hasPendingHookPermissionAsk(larkAppId: string, sessionId: string): boolean {
+  return listPendingAsks().some(ask =>
+    ask.larkAppId === larkAppId && ask.sessionId === sessionId && isHookPermissionAsk(ask));
+}
+
+/** Publish only at a permission ask's actual pending-state edges. The bus catches
+ *  subscriber failures, so dashboard delivery cannot interrupt broker settlement. */
+function publishPermissionPromptActive(ask: InternalPending): void {
+  if (!isHookPermissionAsk(ask)) return;
+  dashboardEventBus.publish({
+    type: 'session.update',
+    body: {
+      sessionId: ask.sessionId,
+      patch: { permissionPromptActive: hasPendingHookPermissionAsk(ask.larkAppId, ask.sessionId) },
+    },
+  });
+}
 
 /** Injected durable store (codex P1-4: no global-dataDir reads from the broker).
  *  Wired once at daemon bootstrap via setAskPersistStore; null → persistence is
@@ -188,6 +215,17 @@ let canTalkChecker:
   | ((larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p', actor?: AskAnswerActor) => boolean)
   | null = null;
 
+let askOwnerResolver: ((ask: AskOwnerBinding) => string | undefined) | null = null;
+
+/** Host-only owner lookup. Re-evaluated on every answer, including after restore. */
+export function setAskOwnerResolver(resolver: (ask: AskOwnerBinding) => string | undefined): void {
+  askOwnerResolver = resolver;
+}
+
+function ownerAnswerer(ask: AskOwnerBinding): string | undefined {
+  return allowsTaskOwnerAnswer(ask) ? askOwnerResolver?.(ask) : undefined;
+}
+
 /** Wire the canTalk predicate. Called once during daemon bootstrap. */
 export function setCanTalkChecker(
   fn: (larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p', actor?: AskAnswerActor) => boolean,
@@ -195,14 +233,87 @@ export function setCanTalkChecker(
   canTalkChecker = fn;
 }
 
+/** Who vouches for the person answering an ask, passed explicitly down every
+ *  answer path (never held in module state):
+ *   - `talk`: an IM card click or text reply. The bot's canTalk gate decides;
+ *     `actor` is only supplied by the text-reply path.
+ *   - `native_gateway`: a native gateway callback. The gateway has already applied
+ *     its own ACL, and nativeGatewayAskDecision has proved the answer targets an
+ *     ask of the exact live execution it is shown for, so only the ask's own
+ *     responder lock still applies. Only `answerNativeGatewayAsk` passes it. */
+type AnswerAuthority =
+  | { kind: 'talk'; actor?: AskAnswerActor }
+  | { kind: 'native_gateway' };
+
+const TALK_AUTHORITY: AnswerAuthority = { kind: 'talk' };
+
 /** A click is authorized iff the clicker may `canTalk` to the bot in this chat.
  *  `botmux ask` is a talk-level interaction (answering the agent's question),
  *  so it follows the canTalk gate — not the stricter canOperate / allowedUsers.
- *  `actor` is only supplied by the text-reply path; card clicks omit it. */
-function isAuthorizedToAnswer(ask: InternalPending, by: string, actor?: AskAnswerActor): boolean {
-  if (ask.answererOpenId && ask.answererOpenId !== by) return false;
+ *  A native gateway answer skips canTalk (see AnswerAuthority), still enforces
+ *  the responder lock, and never uses the Lark task-owner exception. */
+function isAuthorizedToAnswer(ask: InternalPending, by: string, authority: AnswerAuthority): boolean {
+  if (ask.answererOpenId && ask.answererOpenId !== by
+    && (authority.kind === 'native_gateway' || authority.actor?.botSender || ownerAnswerer(ask) !== by)) return false;
+  if (authority.kind === 'native_gateway') return true;
+  const actor = authority.actor;
   if (ask.deliveryTarget && (ask.deliveryTarget.openId !== by || actor?.botSender)) return false;
   return canTalkChecker?.(ask.larkAppId, ask.chatId, by, ask.deliveryTarget ? 'p2p' : ask.chatType, actor) ?? false;
+}
+
+/** A native gateway responder id is a concrete, opaque platform user id. */
+function isNativeGatewayResponder(by: string): boolean {
+  return by.length > 0 && by.length <= 256 && !/[\s\0]/.test(by);
+}
+
+/**
+ * Native gateway answer path. Callers (nativeGatewayAskDecision) must first prove
+ * the gateway's ACL and that the ask belongs to the exact live execution the
+ * gateway acts for. The broker still enforces the nonce, settlement and the
+ * ask's responder lock. Never used by Desktop or Lark.
+ */
+export function answerNativeGatewayAsk(input: {
+  askId: string;
+  nonce: string;
+  by: string;
+  action: NativeGatewayAnswerAction;
+  questionIndex?: number;
+  key?: string;
+  text?: string;
+  confirmEmpty?: boolean;
+}): AskClickOutcome {
+  if (!isNativeGatewayResponder(input.by)) return 'unauthorized';
+  const authority: AnswerAuthority = { kind: 'native_gateway' };
+  const { askId, nonce, by } = input;
+  const target = pending.get(askId);
+  // Native gateways do not carry Lark bot-admin identity and do not persist
+  // bots.json autoApprovePermissionRequests; never let them toggle/submit allow_always.
+  if (target && isHookPermissionAsk(target)) {
+    if (input.action === 'toggle' && input.key === PERMISSION_ALLOW_ALWAYS_KEY) return 'unauthorized';
+    if (input.action === 'submit' && target.selections.get(0)?.has(PERMISSION_ALLOW_ALWAYS_KEY)) return 'unauthorized';
+  }
+  if (input.action === 'toggle') {
+    return toggleAskWith({ askId, nonce, by, questionIndex: input.questionIndex ?? -1, key: input.key ?? '' }, authority);
+  }
+  if (input.action === 'submit') {
+    return submitAskWith({ askId, nonce, by, confirmEmpty: input.confirmEmpty }, authority);
+  }
+  const ask = pending.get(askId);
+  // A text answer carries no nonce of its own downstream; bind it to this ask
+  // instance here.
+  if (!ask || ask.nonce !== nonce) return 'stale';
+  const text = input.text ?? '';
+  if (hasAskForm(ask.questions)) {
+    let values: unknown;
+    try {
+      values = JSON.parse(text);
+    } catch {
+      return 'invalid_form';
+    }
+    return submitAskFormWith({ askId, nonce, by, values }, authority);
+  }
+  if (ask.questions.some(question => question.allowCustom === false)) return 'unauthorized';
+  return submitCustomReplyWith({ askId, by, text }, authority);
 }
 
 function invalidateClosedExplicitAsk(ask: InternalPending | undefined): void {
@@ -221,17 +332,48 @@ function expireAskAtDeadline(ask: InternalPending | undefined): void {
   }
 }
 
+function permissionOriginChanged(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.permissionOriginIsCurrent?.() === false;
+}
+
+function restoredPermissionWithoutFence(ask: InternalPending): boolean {
+  return isHookPermissionAsk(ask) && ask.dormant === true && !ask.permissionOriginIsCurrent;
+}
+
+/** Card-side preflight for the one permission answer that writes persistent
+ *  config. The broker checks again after the async write; a lost race is undone
+ *  by preparePermissionAllowAlways's existing epoch-guarded rollback. */
+export function isPermissionAskOriginCurrent(askId: string): boolean {
+  const ask = pending.get(askId);
+  return !!ask && !ask.settled && isHookPermissionAsk(ask)
+    && !permissionOriginChanged(ask) && !restoredPermissionWithoutFence(ask);
+}
+
+function settlePermissionOriginChanged(ask: InternalPending): void {
+  settle(ask.askId, {
+    kind: 'invalidated', reason: 'permission origin changed', failureCode: 'permission_origin_changed',
+    selected: null, by: null, comment: null, timedOut: false,
+  });
+}
+
+function invalidateChangedPermissionOrigin(ask: InternalPending | undefined): void {
+  if (!ask || ask.settled || !permissionOriginChanged(ask)) return;
+  settlePermissionOriginChanged(ask);
+}
+
 function gateAskDecision(
   ask: InternalPending | undefined,
-  input: { nonce?: string; by: string; actor?: AskAnswerActor },
+  input: { nonce?: string; by: string },
+  authority: AnswerAuthority,
 ): Exclude<AskClickOutcome, 'accepted' | 'toggled' | 'needs_empty_confirm'> | 'ready' {
   invalidateClosedExplicitAsk(ask);
   expireAskAtDeadline(ask);
+  invalidateChangedPermissionOrigin(ask);
   const gate = gateHumanDecisionAttempt({
     exists: !!ask,
     nonceMatches: !!ask && (input.nonce === undefined || ask.nonce === input.nonce),
     settled: ask?.settled ?? false,
-    authorized: !!ask && isAuthorizedToAnswer(ask, input.by, input.actor),
+    authorized: !!ask && isAuthorizedToAnswer(ask, input.by, authority),
   });
   return gate === 'expired' ? 'stale' : gate;
 }
@@ -284,6 +426,9 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
   }
 
   const originKind = input.originKind ?? 'hook';
+  if (input.literalPrompt && (hostManaged || originKind !== 'explicit' || input.requestId !== undefined)) {
+    throw new Error('ask-broker: exact-intent confirmation cannot be resumed');
+  }
   if (input.timeoutMs === 0 && !(hostManaged && originKind === 'host_explicit' && input.requestId?.trim())) {
     throw new Error('ask-broker: no deadline requires a managed explicit Ask with a stable requestId');
   }
@@ -336,6 +481,12 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       if (existing.dormant) {
         return reattachByRequest(existing, signal, input.cardRootMessageId);
       }
+    } else if (sameInvocationFromAnotherExecution(existing, input)) {
+      // The same native gateway invocation re-asked under a different execution
+      // (e.g. its worker generation changed while it was disconnected): the
+      // execution it asked from is over. Say so, rather than report tampering.
+      logger.info?.(`ask-broker: native gateway ask ${existing.askId} re-asked from another execution — ended (key=${askKey})`);
+      return Promise.resolve(nativeGatewayExecutionEndedResult());
     } else {
       // Same key, DIFFERENT immutable identity (crafted / stale-but-mutated
       // re-POST). FAIL CLOSED (codex P1-2): never fall through to a second ask —
@@ -367,6 +518,8 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       requestId,
       originKind,
       resumable,
+      ...(input.permissionRequest !== undefined ? { permissionRequest: input.permissionRequest } : {}),
+      ...(input.permissionOriginIsCurrent ? { permissionOriginIsCurrent: input.permissionOriginIsCurrent } : {}),
       nonce,
       larkAppId: input.larkAppId,
       chatId: input.chatId,
@@ -377,8 +530,10 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
       answererOpenId: input.answererOpenId,
       mentionedOpenId: input.mentionedOpenId,
       deliveryTarget: input.deliveryTarget ? { ...input.deliveryTarget } : undefined,
+      literalPrompt: input.literalPrompt,
       questions: input.questions,
       replyCardTarget: input.replyCardTarget,
+      ...(input.nativeGatewayOrigin ? { nativeGatewayOrigin: input.nativeGatewayOrigin } : {}),
       createdAt,
       deadlineAt,
       settled: false,
@@ -390,13 +545,16 @@ function registerAskInternal(input: CreateAskInput, hostManaged: boolean, signal
     };
     if (!hostManaged) armAskTimeout(ask, input.timeoutMs, createdAt);
     pending.set(askId, ask);
+    publishPermissionPromptActive(ask);
     attachWaiter(ask, resolve, signal);
-    // Persist ONLY resumable origins (codex P1-4). A restart before the card
-    // lands still leaves a resumable record; restore/re-attach re-sends.
-    if (resumable) {
+    // Persist ONLY durable asks: resumable origins (codex P1-4), never native
+    // gateway asks. A restart before the card lands still leaves a resumable record;
+    // restore/re-attach re-sends.
+    if (isDurable(ask)) {
       persistFromInternal(ask);
       logger.info?.(`ask-broker: registered + persisted ask ${askId} (key=${askKey}, session=${input.sessionId})`);
     }
+    if (ask.nativeGatewayOrigin) armNativeGatewayAskSweep();
     void sendCardForAsk(ask);
   });
 }
@@ -451,10 +609,20 @@ function sameIdentity(ask: InternalPending, input: CreateAskInput): boolean {
     ask.rootMessageId === input.rootMessageId &&
     ask.originKind === (input.originKind ?? 'hook') &&
     (ask.timeoutMs === 0) === (input.timeoutMs === 0) &&
+    ask.literalPrompt === input.literalPrompt &&
     ask.answererOpenId === input.answererOpenId &&
     JSON.stringify(ask.deliveryTarget) === JSON.stringify(input.deliveryTarget) &&
+    JSON.stringify(ask.nativeGatewayOrigin) === JSON.stringify(input.nativeGatewayOrigin) &&
+    isHookPermissionAsk(ask) === isHookPermissionAsk(input) &&
     questionsShape(ask.questions) === questionsShape(input.questions)
   );
+}
+
+/** A native gateway ask and a re-registration that differ only in which execution
+ *  they were asked from. */
+function sameInvocationFromAnotherExecution(ask: InternalPending, input: CreateAskInput): boolean {
+  return !!ask.nativeGatewayOrigin && !!input.nativeGatewayOrigin
+    && sameIdentity(ask, { ...input, nativeGatewayOrigin: ask.nativeGatewayOrigin });
 }
 
 /** Stable shape string for question-set equality (prompt + multiSelect + each
@@ -529,8 +697,14 @@ function sendCardForAsk(ask: InternalPending): void {
         }
         return; // sent (or server-deduped to the original) — done
       } catch (err) {
-        const retryable = err instanceof AskDispatchError && err.retryable;
         const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof AskDispatchError && err.releasedBySettle) {
+          // The dispatcher released this send because the ask settled; nothing
+          // is waiting on this card, so it is not a delivery failure.
+          logger.debug(`ask-broker: ${ask.askId} card dispatch released after the ask settled: ${msg}`);
+          return;
+        }
+        const retryable = err instanceof AskDispatchError && err.retryable;
         if (retryable && attempt < CARD_DISPATCH_MAX_ATTEMPTS) {
           const backoff = Math.min(CARD_DISPATCH_BACKOFF_MS * attempt, CARD_DISPATCH_BACKOFF_CAP_MS);
           logger.warn?.(
@@ -642,10 +816,19 @@ function reattachByRequest(ask: InternalPending, signal?: AbortSignal, cardRootM
   });
 }
 
-/** Build the persisted projection from a live internal ask and write it. Only
- *  called for resumable asks. */
+/** Whether this ask may be written to the durable store. A native gateway ask never
+ *  is: it is bound to one live HTTP turn execution (turn + worker generation),
+ *  and neither survives a daemon restart, so a restored copy could never be
+ *  shown or answered again. It still reconnects in-process through the
+ *  in-memory dormant / re-attach path that `resumable` enables. */
+function isDurable(ask: InternalPending): boolean {
+  return ask.resumable && !ask.nativeGatewayOrigin;
+}
+
+/** Build the persisted projection from a live internal ask and write it. A
+ *  no-op unless the ask is durable. */
 function persistFromInternal(ask: InternalPending, strict = false): void {
-  if (!persistStore || !ask.resumable) return;
+  if (!persistStore || !isDurable(ask)) return;
   // A settled ask with a stashed answer is a durable handoff that must be KEPT
   // until claimed; a settled ask without one has nothing left to resume.
   if (ask.settled && !ask.answeredResult) return;
@@ -654,6 +837,7 @@ function persistFromInternal(ask: InternalPending, strict = false): void {
     askKey: ask.askKey,
     requestId: ask.requestId,
     originKind: ask.originKind,
+    ...(ask.permissionRequest !== undefined ? { permissionRequest: ask.permissionRequest } : {}),
     askId: ask.askId,
     nonce: ask.nonce,
     larkAppId: ask.larkAppId,
@@ -701,9 +885,16 @@ export function toggleAsk(args: {
   key: string;
   by: string;
 }): AskClickOutcome {
+  return toggleAskWith(args, TALK_AUTHORITY);
+}
+
+function toggleAskWith(
+  args: { askId: string; nonce: string; questionIndex: number; key: string; by: string },
+  authority: AnswerAuthority,
+): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by });
+  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by }, authority);
   if (gate !== 'ready') return gate;
   if (!ask || hasAskForm(ask.questions) || ask.customRevision !== undefined) return 'stale';
 
@@ -751,9 +942,22 @@ export function submitAsk(args: {
    *  这一种可确认的空提交；其它情形不看它。缺省 false。 */
   confirmEmpty?: boolean;
 }): AskClickOutcome {
+  return submitAskWith(args, TALK_AUTHORITY);
+}
+
+function submitAskWith(
+  args: {
+    askId: string;
+    nonce: string;
+    by: string;
+    selections?: ReadonlyArray<ReadonlyArray<string>>;
+    confirmEmpty?: boolean;
+  },
+  authority: AnswerAuthority,
+): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by });
+  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by }, authority);
   if (gate !== 'ready') return gate;
   if (!ask || hasAskForm(ask.questions) || ask.customRevision !== undefined) return 'stale';
 
@@ -788,6 +992,15 @@ export function submitAsk(args: {
     answers = built;
   }
 
+  // A restored permission card has no live execution fence. Preserve ordinary
+  // answer handoff + CLI-outcome takeover, but never let its allow_always choice
+  // create a persistent approval side effect or a green answered settlement.
+  if (restoredPermissionWithoutFence(ask)
+    && answers[0]?.includes(PERMISSION_ALLOW_ALWAYS_KEY)) {
+    settlePermissionOriginChanged(ask);
+    return 'already_settled';
+  }
+
   // 空提交二次确认（防手滑）：鉴权 + nonce + 单选约束都过了，若「每个问题都允许空集
   // （全多选）」且当前所有问题都没选任何 key，第一次提交先不 settle，返回
   // needs_empty_confirm 让卡片 arm 一个确认按钮；带 confirmEmpty 再点才真正落空答案。
@@ -813,9 +1026,16 @@ export function submitAsk(args: {
 
 /** Atomic form submission shares identity, nonce, deadline and durable settlement. */
 export function submitAskForm(args: { askId: string; nonce: string; by: string; values: unknown }): AskClickOutcome {
+  return submitAskFormWith(args, TALK_AUTHORITY);
+}
+
+function submitAskFormWith(
+  args: { askId: string; nonce: string; by: string; values: unknown },
+  authority: AnswerAuthority,
+): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by });
+  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by }, authority);
   if (gate !== 'ready') return gate;
   if (!ask || !hasAskForm(ask.questions)) return 'stale';
   const values = parseAskFormValues(ask.questions, args.values);
@@ -834,7 +1054,7 @@ export function applyAskForm(args: {
 }): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by });
+  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by }, TALK_AUTHORITY);
   if (gate !== 'ready') return gate;
   if (!ask || !supportsAskCustomInput(ask)) return 'stale';
   if (!Number.isSafeInteger(args.revision) || args.revision !== (ask.customRevision ?? 0)) return 'draft_conflict';
@@ -913,7 +1133,7 @@ export function submitAskChoices(args: {
 }): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by });
+  const gate = gateAskDecision(ask, { nonce: args.nonce, by: args.by }, TALK_AUTHORITY);
   if (gate !== 'ready') return gate;
   if (!ask || hasAskForm(ask.questions) || args.selections.length !== ask.questions.length) return 'stale';
   for (const [i, q] of ask.questions.entries()) {
@@ -978,9 +1198,16 @@ export function submitCustomReply(args: {
   text: string;
   actor?: AskAnswerActor;
 }): AskClickOutcome {
+  return submitCustomReplyWith(args, { kind: 'talk', actor: args.actor });
+}
+
+function submitCustomReplyWith(
+  args: { askId: string; by: string; text: string; actor?: AskAnswerActor },
+  authority: AnswerAuthority,
+): AskClickOutcome {
   gcSettled();
   const ask = pending.get(args.askId);
-  const gate = gateAskDecision(ask, { by: args.by, actor: args.actor });
+  const gate = gateAskDecision(ask, { by: args.by }, authority);
   if (gate !== 'ready') return gate;
   if (!ask || isUnclaimedHookAsk(ask)) return 'stale';
   const text = args.text.trim();
@@ -1061,7 +1288,7 @@ export function listPendingHostChoicesByAnchor(args: AskMessageAnchor & {
     expireAskAtDeadline(ask);
     if (!hostChoiceFallbackMatches(ask, args) || isUnclaimedHookAsk(ask)) continue;
     if (args.sessionId !== undefined && ask.sessionId !== args.sessionId) continue;
-    if (!isAuthorizedToAnswer(ask, args.by, args.actor)) continue;
+    if (!isAuthorizedToAnswer(ask, args.by, { kind: 'talk', actor: args.actor })) continue;
     matches.push(snapshot(ask));
   }
   return matches;
@@ -1214,6 +1441,101 @@ export function invalidateReplyCardAsks(target: { larkAppId: string; sessionId: 
   }
 }
 
+/** How often pending native gateway asks are re-checked against their execution. */
+const NATIVE_GATEWAY_ASK_SWEEP_MS = 2_000;
+
+let nativeGatewayAskIsLive: ((ask: PendingAsk) => boolean) | null = null;
+let nativeGatewayAskSweepHandle: NodeJS.Timeout | undefined;
+
+/**
+ * Wire the native gateway core's liveness test for its asks (daemon
+ * bootstrap). While native gateway asks are pending the broker re-checks each one;
+ * an ask whose exact execution is no longer live on two consecutive checks —
+ * its turn finished, its worker generation was replaced, its dispatch attempt
+ * was superseded, or its session closed — is invalidated, so the CLI blocked
+ * on it gets a terminal result instead of waiting for a card the gateway can
+ * no longer show. Without a checker, native gateway asks are not swept.
+ */
+export function setNativeGatewayAskLivenessChecker(checker: ((ask: PendingAsk) => boolean) | null): void {
+  nativeGatewayAskIsLive = checker;
+  if (checker) armNativeGatewayAskSweep();
+  else stopNativeGatewayAskSweep();
+}
+
+function hasPendingNativeGatewayAsk(): boolean {
+  for (const ask of pending.values()) {
+    if (ask.nativeGatewayOrigin && !ask.settled) return true;
+  }
+  return false;
+}
+
+function armNativeGatewayAskSweep(): void {
+  if (nativeGatewayAskSweepHandle || !nativeGatewayAskIsLive || !hasPendingNativeGatewayAsk()) return;
+  nativeGatewayAskSweepHandle = setInterval(sweepNativeGatewayAsks, NATIVE_GATEWAY_ASK_SWEEP_MS);
+  nativeGatewayAskSweepHandle.unref?.();
+}
+
+function stopNativeGatewayAskSweep(): void {
+  clearInterval(nativeGatewayAskSweepHandle);
+  nativeGatewayAskSweepHandle = undefined;
+}
+
+/** Native gateway asks whose liveness check has thrown; each is logged once. */
+const nativeGatewayLivenessFailures = new Set<string>();
+/** Native gateway asks found not live by the previous sweep. */
+const nativeGatewayAskNotLiveOnce = new Set<string>();
+
+/**
+ * An ask ends only when two consecutive sweeps find its execution not live: a
+ * same-turn managed-origin revoke followed by its republication (the worker's
+ * provisional release) can hide a live execution for an instant. A check that
+ * cannot decide keeps the ask: only a proven-ended execution ends it.
+ */
+function nativeGatewayAskExecutionEnded(ask: InternalPending, isLive: (ask: PendingAsk) => boolean): boolean {
+  try {
+    const live = isLive(snapshot(ask));
+    nativeGatewayLivenessFailures.delete(ask.askId);
+    if (live) {
+      nativeGatewayAskNotLiveOnce.delete(ask.askId);
+      return false;
+    }
+    if (nativeGatewayAskNotLiveOnce.has(ask.askId)) return true;
+    nativeGatewayAskNotLiveOnce.add(ask.askId);
+    return false;
+  } catch (err) {
+    if (!nativeGatewayLivenessFailures.has(ask.askId)) {
+      nativeGatewayLivenessFailures.add(ask.askId);
+      logger.warn?.(
+        `ask-broker: liveness check for native gateway ask ${ask.askId} failed; keeping it: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return false;
+  }
+}
+
+function sweepNativeGatewayAsks(): void {
+  const isLive = nativeGatewayAskIsLive;
+  if (!isLive) {
+    stopNativeGatewayAskSweep();
+    return;
+  }
+  const ended = [...pending.values()]
+    .filter(ask => ask.nativeGatewayOrigin && !ask.settled && nativeGatewayAskExecutionEnded(ask, isLive));
+  for (const tracked of [nativeGatewayLivenessFailures, nativeGatewayAskNotLiveOnce]) {
+    for (const askId of tracked) {
+      const ask = pending.get(askId);
+      if (!ask || ask.settled || ended.includes(ask)) tracked.delete(askId);
+    }
+  }
+  for (const ask of ended) {
+    logger.info?.(
+      `ask-broker: native gateway ask ${ask.askId} invalidated — its turn execution is no longer live (session=${ask.sessionId})`,
+    );
+    settle(ask.askId, nativeGatewayExecutionEndedResult());
+  }
+  if (!hasPendingNativeGatewayAsk()) stopNativeGatewayAskSweep();
+}
+
 /** Invalidate every pending ask. Intended for daemon shutdown / restart paths
  *  so CLI subprocesses unblock with `kind:'invalidated'` instead of waiting
  *  forever on a dead daemon. Returns the number of asks actually settled
@@ -1299,6 +1621,7 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       askKey: p.askKey,
       requestId: p.requestId,
       originKind: p.originKind,
+      ...(p.permissionRequest !== undefined ? { permissionRequest: p.permissionRequest } : {}),
       resumable: true, // only resumable origins were ever persisted
       nonce: p.nonce,
       larkAppId: p.larkAppId,
@@ -1336,6 +1659,9 @@ export function restorePersistedAsks(now: number = Date.now(), larkAppId?: strin
       legacyUnscopedChatText,
     };
     pending.set(p.askId, ask);
+    // A reconnecting dashboard may already have cached this session as false.
+    // Publish the restored pending edge too; a restored settled stash is not pending now.
+    if (!ask.settled) publishPermissionPromptActive(ask);
     // Re-arm the absolute handoff-expiry reaper for a restored stash (codex
     // P1-4): a SECOND restart before the hook claims must still reap memory +
     // disk at the ORIGINAL answeredAt + retention, not restart the clock.
@@ -1419,6 +1745,7 @@ function abandonUnclaimedHookAsk(askId: string): void {
   clearTimeout(ask.handoffExpiryHandle);
   clearTimeout(ask.reclaimHandle);
   pending.delete(askId);
+  publishPermissionPromptActive(ask);
   persistStore?.remove(ask.askKey);
   logger.info?.(
     `ask-broker: no hook re-attached to dormant ask ${askId} within ${Math.round(hookReclaimGraceMs / 1000)}s — ` +
@@ -1499,6 +1826,7 @@ function settle(askId: string, result: AskResult): void {
     ask.answeredResult = result;
     ask.terminalResult = result;
     clearTimeout(ask.timeoutHandle);
+    publishPermissionPromptActive(ask);
     persistFromInternal(ask); // re-persist WITH answeredResult + answeredAt (kept until claimed)
     // Arm the absolute handoff-expiry timer (codex P1-4): if the reconnecting
     // hook never claims this stash (CLI gone for good), reap memory + disk
@@ -1517,6 +1845,7 @@ function settle(askId: string, result: AskResult): void {
   // Terminal non-answers must replay directly instead of reattaching a waiter.
   // The answered-stash branch above keeps dormant until its answer is claimed.
   ask.dormant = false;
+  publishPermissionPromptActive(ask);
   clearTimeout(ask.timeoutHandle);
   clearTimeout(ask.reclaimHandle);
   // The durable record's job is done the moment the ask leaves the pending
@@ -1557,6 +1886,20 @@ export function invalidateExplicitAsk(input: CreateAskInput, reason: string): vo
   if (ask?.originKind === 'host_explicit' && sameIdentity(ask, input)) {
     settle(ask.askId, { kind: 'invalidated', reason, selected: null, by: null, comment: null, timedOut: false });
   }
+}
+
+/** Invalidate an active host-managed ask by its exact scoped identity (e.g., when
+ *  the turn it belongs to finishes on its own or is superseded by new input). */
+export function invalidateHostAsk(
+  target: { larkAppId: string; sessionId: string; originKind: string; requestId: string },
+  reason: string,
+): boolean {
+  if (!target.originKind.startsWith('host_')) return false;
+  const key = askKeyFor(target.larkAppId, target.sessionId, target.originKind, target.requestId);
+  const ask = findByKey(key);
+  if (!ask || ask.settled || ask.originKind !== target.originKind) return false;
+  settle(ask.askId, { kind: 'invalidated', reason, selected: null, by: null, comment: null, timedOut: false });
+  return true;
 }
 
 export function explicitAskSnapshot(input: CreateAskInput): PendingAsk | undefined {
@@ -1613,11 +1956,14 @@ function snapshot(ask: InternalPending): PendingAsk {
     timeoutMs: _tm, timeoutStartsAfterDelivery: _td, timeoutStartedAt: _ts,
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
+    permissionOriginIsCurrent: _po,
     legacyUnscopedChatText: _lu,
     ...rest
   } = ask;
   return {
     ...rest,
+    requestId: ask.requestId,
+    ownerAnswererOpenId: ownerAnswerer(ask),
     ...(ask.customAnswers ? { customAnswers: [...ask.customAnswers] } : {}),
     ...(ask.deliveryTarget ? { deliveryTarget: { ...ask.deliveryTarget } } : {}),
     ...(ask.terminalResult ? { result: ask.terminalResult } : {}),
@@ -1776,7 +2122,12 @@ export function _resetForTest(): void {
   pending.clear();
   dispatcher = null;
   canTalkChecker = null;
+  askOwnerResolver = null;
   explicitAskSessionChecker = null;
+  nativeGatewayAskIsLive = null;
+  nativeGatewayLivenessFailures.clear();
+  nativeGatewayAskNotLiveOnce.clear();
+  stopNativeGatewayAskSweep();
   handoffRetentionMs = HANDOFF_RETENTION_MS; // restore default retention
   hookReclaimGraceMs = HOOK_RECLAIM_GRACE_MS;
   reclaimClockStarted = false;

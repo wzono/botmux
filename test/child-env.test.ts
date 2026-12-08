@@ -641,6 +641,9 @@ describe('scrubSessionTurnMarkerEnv()', () => {
       BOTMUX_SEND_RELAY: '/tmp/relay',
       BOTMUX_MCP_GATEWAY_SOCKET: '/tmp/mcp.sock',
       BOTMUX_DAEMON_IPC_PORT: '7951',
+      // A daemon restarted from a CLI shell must not pass the old Bot's
+      // one-shot default to a different Pi session with no saved level.
+      BOTMUX_PI_RESUME_FALLBACK_THINKING: 'xhigh',
       BOTMUX_OWNER_OPEN_ID: 'ou_x',
       IS_SANDBOX: '1',
       CLAUDE_CONFIG_DIR: '/leak/claude',
@@ -798,7 +801,7 @@ describe('process-boundary env scrub call sites', () => {
         'scrubClaudeSessionMarkerEnv', 'scrubWorkflowWorkerEnv'],
       'dashboard.ts': ['scrubWorkflowWorkerEnv'],
       'worker.ts': ['scrubSessionCliHomeEnv', 'scrubClaudeSessionMarkerEnv'],
-      'index-plugin-supervisor.ts': ['scrubExternalMemberEnv'],
+      'index-plugin-supervisor.ts': ['scrubExternalMemberEnv', 'scrubSessionTempEnv'],
     };
     for (const [rel, fns] of Object.entries(required)) {
       const src = read(rel);
@@ -818,6 +821,7 @@ describe('process-boundary env scrub call sites', () => {
     expect(callsOnProcessEnv(read('worker.ts'), 'scrubWorkflowWorkerEnv')).toBe(false);
     // The external-member launcher scrubs the env it hands the plugin supervisor.
     expect(read('core/plugins/supervisor-client.ts')).toMatch(/\bscrubExternalMemberEnv\(/);
+    expect(read('core/plugins/supervisor-client.ts')).toMatch(/\bscrubSessionTempEnv\(/);
   });
 
   // 源码结构护栏(K2)：worker 的 CLI child / engine / runner env 都在 worker.ts 巨型闭包里拼装，没有

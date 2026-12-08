@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { crossChatFollowThreadDir } from './cross-chat-follow-thread-store.js';
 
 export const dispatchTaskDecisionDirectory = (dataDir: string) => join(dataDir, '.dashboard-secret.dispatch-task-decisions');
+export const oncallTraceLockDirectory = (dataDir: string) => join(dataDir, 'oncall-trace-locks');
 
 /** Host-only task and project authority, not model-readable project metadata. Keep the
  * whole directories masked, including files created after a worker launches.
@@ -10,10 +11,14 @@ export const dispatchTaskDecisionDirectory = (dataDir: string) => join(dataDir, 
 export function hostAuthorityPaths(dataDir: string): string[] {
   return [
     join(dataDir, '.dashboard-secret.project-attachments'),
+    join(dataDir, '.dashboard-secret.model-credential-health'),
+    join(dataDir, '.dashboard-secret.recovery-outcomes'),
+    join(dataDir, '.dashboard-secret.recovery-outcomes-events'),
     join(dataDir, '.dashboard-secret.project-source-grants'),
     join(dataDir, '.dashboard-secret.project-imports'),
     dispatchTaskDecisionDirectory(dataDir),
     crossChatFollowThreadDir(dataDir),
+    oncallTraceLockDirectory(dataDir),
     join(dataDir, 'session-turns'),
   ];
 }

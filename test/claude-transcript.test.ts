@@ -7,13 +7,14 @@
  *   - extractAssistantText / joinAssistantText concatenate multi-block text.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, ftruncateSync, utimesSync, mkdirSync, renameSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { hasTrailingBridgeSentinelLine, shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
 import {
   drainTranscript,
   normaliseForFingerprint,
+  normaliseTranscriptFingerprintCandidates,
   pickAssistantTextEvents,
   extractAssistantText,
   joinAssistantText,
@@ -25,6 +26,9 @@ import {
   extractAssistantTurns,
   extractLastAssistantTurn,
   isMeaningfulUserEvent,
+  isMeaningfulQueuedCommand,
+  isMidTurnAbsorbedQueuedCommand,
+  isIntraTurnAttachmentEvent,
   isScheduledTurnStartEvent,
   cronCreateToolUseIds,
   cronCreateAcks,
@@ -33,6 +37,8 @@ import {
   isTranscriptRateLimitEvent,
   transcriptFilesSignature,
   classifyClaudeTerminalEvent,
+  isClaudeTurnTerminalEvent,
+  isClaudeRefusalErrorEvent,
   isSyntheticNoModelReplyEvent,
   apiErrorMessageText,
   claudeGoalAbortNotice,
@@ -43,6 +49,68 @@ import {
   AbsorbedReplyCollector,
   type TranscriptEvent,
 } from '../src/services/claude-transcript.js';
+
+describe('queued command provenance', () => {
+  const queued = (metadata: Record<string, unknown> = {}, prompt = 'Continue the request'): TranscriptEvent => ({
+    type: 'attachment',
+    uuid: 'queued-provenance',
+    attachment: { type: 'queued_command', commandMode: 'prompt', prompt, ...metadata },
+  });
+
+  it.each([
+    ['with nested metadata', { origin: { kind: 'peer' }, isMeta: true }],
+    ['without the optional metadata flag', { origin: { kind: 'peer' } }],
+    ['with a false metadata flag', { origin: { kind: 'peer' }, isMeta: false }],
+    ['with additional sender fields', { origin: { kind: 'peer', from: 'worker', senderTaskId: 'agent-1' }, isMeta: true }],
+  ])('keeps a peer report %s inside the current turn', (_name, metadata) => {
+    const event = queued(metadata, '<agent-message from="worker">Partial result</agent-message>');
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it('recognizes peer provenance without relying on an XML wrapper', () => {
+    const event = queued({ origin: { kind: 'peer' } }, 'Partial result without markup');
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it('does not treat a peer report rendered as a reminder as an absorbed human input', () => {
+    const event = { ...queued({ origin: { kind: 'peer' }, isMeta: true }), renderedRole: 'system' };
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it.each([
+    ['legacy input without provenance', {}],
+    ['human input with metadata', { origin: { kind: 'human' }, isMeta: true }],
+    ['human input without metadata', { origin: { kind: 'human' } }],
+  ])('continues to recognize %s as a submitted prompt', (_name, metadata) => {
+    const event = queued(metadata, '<agent-message from="worker">User-supplied literal text</agent-message>');
+    expect(isMeaningfulQueuedCommand(event)).toBe(true);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(false);
+  });
+
+  it('preserves the existing mid-turn rendering of a real human input', () => {
+    const event = { ...queued({ origin: { kind: 'human' }, isMeta: true }), renderedRole: 'system' };
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(true);
+    expect(isIntraTurnAttachmentEvent(event)).toBe(true);
+  });
+
+  it.each([
+    ['task notification', queued({ commandMode: 'task-notification' })],
+    ['empty prompt', queued({}, '')],
+    ['sidechain prompt', { ...queued(), isSidechain: true }],
+    ['non-queued attachment', { type: 'attachment', attachment: { type: 'edited_text_file', prompt: 'changed' } }],
+  ])('does not start a turn for a %s', (_name, event) => {
+    expect(isMeaningfulQueuedCommand(event)).toBe(false);
+    expect(isMidTurnAbsorbedQueuedCommand(event)).toBe(false);
+    expect(isIntraTurnAttachmentEvent(event)).toBe((_name !== 'sidechain prompt'));
+  });
+});
 
 let dir: string;
 let path: string;
@@ -96,6 +164,25 @@ describe('drainTranscript', () => {
     const r2 = drainTranscript(path, r1.newOffset);
     expect(r2.events.length).toBe(1);
     expect(r2.events[0].uuid).toBe('u2');
+  });
+
+  it('tracks the file and the actual complete-byte origin across idle reads and replacement', () => {
+    appendLine({ type: 'other', uuid: 'old-file-record-with-a-long-id' });
+    expect(drainTranscript(path, 0).appendStream).toBeUndefined();
+    const first = drainTranscript(path, 0, true);
+    expect(first.appendStream?.start).toBe(0);
+    expect(first.appendStream?.fileIdentity).toBeTruthy();
+    const idle = drainTranscript(path, first.newOffset, true);
+    expect(idle.events).toEqual([]);
+    expect(idle.appendStream).toEqual({ start: first.newOffset, fileIdentity: first.appendStream?.fileIdentity });
+
+    // Keep the old inode alive so a replacement cannot reuse it.
+    renameSync(path, `${path}.old`);
+    appendLine({ type: 'other', uuid: 'replacement' });
+    const replaced = drainTranscript(path, first.newOffset, true);
+    expect(replaced.events.map(event => event.uuid)).toEqual(['replacement']);
+    expect(replaced.appendStream?.start).toBe(0);
+    expect(replaced.appendStream?.fileIdentity).not.toBe(first.appendStream?.fileIdentity);
   });
 
   it('skips malformed JSON lines silently', () => {
@@ -286,6 +373,30 @@ describe('synthetic no-model-reply records', () => {
 });
 
 describe('classifyClaudeTerminalEvent', () => {
+  it.each(['prohibited_content', 'end_turn', 'stop_sequence'])('keeps client tool calls open with stop_reason=%s', stopReason => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: {
+        role: 'assistant', model: 'proxy-model', stop_reason: stopReason,
+        content: [{ type: 'text', text: 'Checking.' }, { type: 'tool_use', id: 'call_1', name: 'Bash' }],
+      },
+    };
+    expect(classifyClaudeTerminalEvent(call)).toBeUndefined();
+  });
+
+  it('honors structured errors and terminal responses containing server-side tool blocks', () => {
+    const call: TranscriptEvent = {
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'tool_use', id: 'call_1', name: 'Bash' }] },
+    };
+    expect(isClaudeTurnTerminalEvent({ ...call, isApiErrorMessage: true })).toBe(true);
+    expect(isClaudeTurnTerminalEvent({ ...call, apiErrorStatus: 429 })).toBe(true);
+    expect(classifyClaudeTerminalEvent({
+      type: 'assistant',
+      message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'server_tool_use', id: 'srv_1', name: 'web_search' }] },
+    })).toEqual({ status: 'completed' });
+  });
+
   it('classifies the observed unknown + unexpected EOF fixture as retryable failure', () => {
     const ev: TranscriptEvent = {
       type: 'assistant',
@@ -329,6 +440,53 @@ describe('classifyClaudeTerminalEvent', () => {
       status: 'failed',
       errorCode,
       retryable: false,
+    });
+  });
+
+  describe('API safety refusal', () => {
+    // Claude Code's terminal refusal frame (no fallback retry ran, or its own
+    // fallback refused too): `error:"invalid_request"` plus the stream's
+    // `stop_reason:"refusal"` and `stop_details`.
+    const refusal = (extra: Partial<TranscriptEvent> = {}, message: Record<string, unknown> = {}): TranscriptEvent => ({
+      type: 'assistant',
+      uuid: 'refused-1',
+      isApiErrorMessage: true,
+      error: 'invalid_request',
+      message: {
+        role: 'assistant',
+        model: '<synthetic>',
+        stop_reason: 'refusal',
+        stop_details: { category: 'cyber', explanation: null },
+        content: [{ type: 'text', text: "API Error: Claude Code can't help with this. Start a new session to continue." }],
+        ...message,
+      } as any,
+      ...extra,
+    });
+
+    it('flags the refusal frame on the unchanged invalid-request failure', () => {
+      expect(isClaudeRefusalErrorEvent(refusal())).toBe(true);
+      expect(classifyClaudeTerminalEvent(refusal())).toEqual({
+        status: 'failed', errorCode: 'provider_invalid_request', retryable: false, safetyRefusal: true,
+      });
+    });
+
+    it.each([
+      ['a model declining in an ordinary reply', refusal({ isApiErrorMessage: false, error: undefined },
+        { model: 'claude-opus-4-8', stop_reason: 'end_turn', content: [{ type: 'text', text: "I can't help with that." }] }),
+      'completed'],
+      ['a gateway error that names a refusal only in text', refusal({ apiErrorStatus: 400 },
+        { stop_reason: 'stop_sequence', stop_details: undefined, content: [{ type: 'text', text: 'API Error: 400 content refused by safety policy' }] }),
+      'provider_invalid_request'],
+      ['a sub-agent refusal', refusal({ isSidechain: true }), undefined],
+    ])('does not read %s as the turn refusal', (_name, ev, expected) => {
+      expect(isClaudeRefusalErrorEvent(ev)).toBe(false);
+      const outcome = classifyClaudeTerminalEvent(ev);
+      if (expected === undefined) expect(outcome).toBeUndefined();
+      else if (expected === 'completed') expect(outcome).toEqual({ status: 'completed' });
+      else {
+        expect(outcome).toMatchObject({ status: 'failed', errorCode: expected });
+        expect(outcome).not.toHaveProperty('safetyRefusal');
+      }
     });
   });
 
@@ -1805,6 +1963,17 @@ describe('soft-newline residue in transcript fingerprint searches', () => {
   const recorded = 'echo foo\\\\\nbar with enough content to identify the turn';
   const fingerprint = normaliseForFingerprint(sent).slice(0, 30);
 
+  it('keeps raw candidate positions stable and appends unwrapped variants', () => {
+    const logical = '<pasted_content id="literal">\nline one\nline two\n</pasted_content id="literal">';
+    const recorded = '<pasted_content id="literal">\\\nline one\nline two\n</pasted_content id="literal">';
+    expect(normaliseTranscriptFingerprintCandidates(recorded)).toEqual([
+      normaliseForFingerprint(recorded),
+      normaliseForFingerprint(logical),
+      '\\ line one line two',
+      'line one line two',
+    ]);
+  });
+
   it('matches residue-bearing user records in direct, fan-out, and exact-content searches', () => {
     appendLine({ type: 'user', message: { role: 'user', content: recorded } });
     expect(jsonlContainsFingerprint(path, fingerprint)).toBe(true);
@@ -2402,6 +2571,26 @@ describe('absorbedInputReplyText', () => {
     expect(absorbedInputReplyText(events, 'qC')).toEqual({ text: 'CI is green.', lastUuid: 'aC', uuids: ['aC'], source: 'text' });
   });
 
+  it('stops a human fold at a later peer reminder instead of taking the peer answer', () => {
+    const reminder = (uuid: string, kind: 'human' | 'peer', prompt: string): TranscriptEvent => ({
+      type: 'attachment', uuid, renderedRole: 'system',
+      attachment: {
+        type: 'queued_command', prompt, commandMode: 'prompt',
+        origin: { kind }, isMeta: true,
+      },
+    } as TranscriptEvent);
+    const events = [
+      reminder('human-fold', 'human', 'is CI green?'),
+      reminder('peer-fold', 'peer', 'acknowledge the worker'),
+      text('peer-answer', 'Acknowledged'),
+      duration,
+    ];
+    expect(absorbedInputReplyText(events, 'human-fold')).toBeUndefined();
+    // The reply boundary must not turn the internal peer into an absorbed
+    // human turn; only the collector's attribution window changes.
+    expect(isMidTurnAbsorbedQueuedCommand(events[1])).toBe(false);
+  });
+
   it('reads past the request copy Claude Code writes before the answer', () => {
     // Shape of a live 2.1.323 transcript: two messages folded together, then
     // a uuid-less copy of the request's user content, then the answer.
@@ -2442,6 +2631,20 @@ describe('AbsorbedReplyCollector (live feed)', () => {
     expect(c.feed(ev('a3', { type: 'tool_use', id: 't2', name: 'Bash', input: {} }))).toBe(true);
     expect(c.feed(ev('a4', { type: 'text', text: 'later narration' }))).toBe(true);
     expect(c.reply()).toEqual({ text: 'it is gpt-6-astra', lastUuid: 'a2', uuids: ['a2'], source: 'thinking' });
+  });
+
+  it('stops at a peer reminder and ignores the peer answer in the previous fold', () => {
+    const c = new AbsorbedReplyCollector();
+    const peer = {
+      type: 'attachment', uuid: 'peer-fold', renderedRole: 'system',
+      attachment: {
+        type: 'queued_command', commandMode: 'prompt', prompt: 'acknowledge the worker',
+        origin: { kind: 'peer' }, isMeta: true,
+      },
+    } as TranscriptEvent;
+    expect(c.feed(peer)).toBe(true);
+    expect(c.feed(ev('peer-answer', { type: 'text', text: 'Acknowledged' }))).toBe(true);
+    expect(c.reply()).toBeUndefined();
   });
 });
 

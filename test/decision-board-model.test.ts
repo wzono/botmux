@@ -5,6 +5,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   cleanChatName,
+  applyBoardStepUpdates,
+  BOARD_STATE_LABELS,
   formatBatchEntries,
   composeStewardGuide,
   effectivePrimaryChat,
@@ -12,11 +14,15 @@ import {
   itemMissingChat,
   linkDefaultLabel,
   formatBatchEcho,
+  formatBatchEchoCard,
   formatBatchMessage,
   splitEchoText,
   formatBoardTurnId,
   linkUrl,
   normalizeStewardConfig,
+  normalizeBoardSteps,
+  parseBoardStepSpec,
+  parseBoardStepUpdateSpec,
   parseBoardTurnId,
   parseItemRef,
   parseLinkSpec,
@@ -71,6 +77,43 @@ describe('CLI 参数解析', () => {
     expect(parseUnlinkSpec('pr=not-a-pr')).toEqual({ kind: 'pr', raw: 'not-a-pr' });
     expect(parseUnlinkSpec('jira=ABC-1')).toHaveProperty('error');
     expect(parseUnlinkSpec('chat=')).toHaveProperty('error');
+  });
+});
+
+describe('分步骤模型', () => {
+  it('校验并规整显式步骤，拒绝超数、非法状态、超长文案和不安全 / 重复 id', () => {
+    expect(normalizeBoardSteps(null)).toEqual({ ok: true, value: null });
+    expect(normalizeBoardSteps([])).toEqual({ ok: true, value: null });
+    expect(normalizeBoardSteps([{ id: ' implement ', label: ' 开发实现 ', status: 'active', note: ' 补测试 ' }]))
+      .toEqual({ ok: true, value: [{ id: 'implement', label: '开发实现', status: 'active', note: '补测试' }] });
+    expect(normalizeBoardSteps(Array.from({ length: 21 }, (_, i) => ({ label: `s${i}`, status: 'pending' })))).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: 'x', status: 'unknown' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: ' ', status: 'pending' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: 'x'.repeat(81), status: 'pending' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ label: 'x', status: 'pending', note: 'n'.repeat(201) }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ id: '../bad', label: 'x', status: 'pending' }])).toHaveProperty('error');
+    expect(normalizeBoardSteps([{ id: 'same', label: 'a', status: 'pending' }, { id: 'same', label: 'b', status: 'done' }])).toHaveProperty('error');
+  });
+
+  it('CLI step spec 缺省 pending，备注可含冒号；局部更新按 id、序号、精确标题并支持清备注', () => {
+    expect(parseBoardStepSpec('需求确认')).toEqual({ ok: true, value: { label: '需求确认', status: 'pending' } });
+    expect(parseBoardStepSpec('开发实现=active:接口: UI 联调')).toEqual({ ok: true, value: { label: '开发实现', status: 'active', note: '接口: UI 联调' } });
+    expect(parseBoardStepUpdateSpec('2=done:完成')).toEqual({ ok: true, value: { target: '2', status: 'done', note: '完成' } });
+    expect(parseBoardStepUpdateSpec('2=nope')).toHaveProperty('error');
+    const steps = [
+      { id: 'design', label: '设计', status: 'pending' as const, note: '旧备注' },
+      { label: '开发', status: 'pending' as const },
+      { label: '验收', status: 'pending' as const },
+    ];
+    const byId = applyBoardStepUpdates(steps, [{ target: 'design', status: 'done', note: null }]);
+    expect(byId.ok && byId.value[0]).toMatchObject({ id: 'design', status: 'done' });
+    expect(byId.ok && byId.value[0]).not.toHaveProperty('note');
+    const byOrdinal = applyBoardStepUpdates(steps, [{ target: '2', status: 'active', note: '实现中' }]);
+    expect(byOrdinal.ok && byOrdinal.value[1]).toMatchObject({ status: 'active', note: '实现中' });
+    const byLabel = applyBoardStepUpdates(steps, [{ target: '验收', status: 'blocked' }]);
+    expect(byLabel.ok && byLabel.value[2]).toMatchObject({ status: 'blocked' });
+    expect(applyBoardStepUpdates(steps, [{ target: '不存在', status: 'done' }])).toHaveProperty('error');
+    expect(applyBoardStepUpdates([{ label: '同名', status: 'pending' }, { label: '同名', status: 'pending' }], [{ target: '同名', status: 'done' }])).toHaveProperty('error');
   });
 });
 
@@ -233,6 +276,94 @@ describe('批次消息', () => {
     expect(prompt.slice(prompt.indexOf('\n\n') + 2).replace('（已随消息附上）', '（见下方图片）'))
       .toBe(echo.slice(echo.indexOf('\n\n') + 2));
     expect(echo).not.toContain('botmux');
+  });
+
+  it('卡片回显：事项和主群都是可点击文案，标题 / 群名 / 说明里的 Markdown 字符已转义', () => {
+    const itemLink = 'https://applink.feishu.cn/client/web_url/open?mode=sidebar-semi&item=31';
+    const chatLink = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_review';
+    const entries = [{
+      seq: 31, title: '授信 [方式] (新版) *灰度*', state: 'decide' as const, stage: '在审', choice: 'A',
+      choiceLabel: '恢复', recommended: true, text: '保留 *星号* 与 [括号]', fileCount: 1, link: itemLink,
+      primaryChat: { text: '主群 [评审] (正式)', url: chatLink },
+    }];
+    const plain = formatBatchEcho({ header: '📥 收到 1 项（批次 #8）', entries, locale: 'zh' });
+    expect(plain).toContain(`主群：主群 [评审] (正式) ${chatLink}`);
+    const card = JSON.parse(formatBatchEchoCard({ header: '📥 收到 1 项（批次 #8）', entries, locale: 'zh' })!);
+    expect(card).toMatchObject({ schema: '2.0', header: { template: 'blue', title: { tag: 'plain_text' } } });
+    const content = card.body.elements[0].content as string;
+    expect(content).toContain(`[#31 授信 \\[方式\\] \\(新版\\) \\*灰度\\*](${itemLink})（待拍板·在审）`);
+    expect(content).toContain(`主群：[主群 \\[评审\\] \\(正式\\)](${chatLink})`);
+    expect(content).toContain('保留 \\*星号\\* 与 \\[括号\\]');
+    expect(content).not.toContain(` ${itemLink}`);
+    expect(content).not.toContain(` ${chatLink}`);
+  });
+
+  it('卡片回显支持英文；没有链接时标题与主群退为普通文字', () => {
+    const content = (JSON.parse(formatBatchEchoCard({
+      header: '📥 1 decision (batch #8)',
+      entries: [{ seq: 9, title: 'API [v2]', state: 'active', text: '', fileCount: 0, primaryChat: { text: 'Review [API]', url: '' } }],
+      locale: 'en',
+    })!).body.elements[0].content as string);
+    expect(content).toContain(`#9 API \\[v2\\]（${BOARD_STATE_LABELS.en.active}）`);
+    expect(content).toContain('Review \\[API\\]');
+    expect(content).not.toContain('](');
+  });
+
+  it('卡片预算放不下长说明时返回空，不截断 owner 原文', () => {
+    const text = '甲'.repeat(10_000);
+    expect(formatBatchEchoCard({
+      header: 'batch', entries: [{ seq: 1, title: 'long', state: 'decide', text, fileCount: 0 }], locale: 'en',
+    })).toBeUndefined();
+  });
+
+  it.each([
+    { marker: '$&', escaped: '$&amp;' },
+    { marker: '$$', escaped: '$$' },
+    { marker: "$'", escaped: "$'" },
+    { marker: '$`', escaped: '$\\`' },
+  ])('主群名里的替换序列 $marker 按字面渲染', ({ marker, escaped }) => {
+    const chatLink = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_review';
+    const content = JSON.parse(formatBatchEchoCard({
+      header: 'batch',
+      entries: [{ seq: 1, title: 'item', state: 'decide', text: '', fileCount: 0, primaryChat: { text: `Ops ${marker}`, url: chatLink } }],
+      locale: 'zh',
+    })!).body.elements[0].content as string;
+    expect(content).toContain(`\n主群：[Ops ${escaped}](${chatLink})\n选：`);
+    expect(content).not.toContain(`\n主群：Ops `);
+  });
+
+  it('主群链接只替换标题后的实际主群行，不误伤阶段里伪造的同形文本', () => {
+    const chatLink = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_review';
+    const text = '评审群';
+    const content = JSON.parse(formatBatchEchoCard({
+      header: 'batch',
+      entries: [{
+        seq: 1, title: 'item', state: 'decide', stage: `在审\n主群：${text} ${chatLink}`, text: '', fileCount: 0,
+        primaryChat: { text, url: chatLink },
+      }],
+      locale: 'zh',
+    })!).body.elements[0].content as string;
+    expect(content).toContain(`\n主群：[${text}](${chatLink})\n选：`);
+    expect(content).not.toContain(`\n主群：${text} ${chatLink}\n选：`);
+  });
+
+  it('说明里的行首列表、分隔线和缩进代码语法按普通文字转义', () => {
+    const content = JSON.parse(formatBatchEchoCard({
+      header: 'batch',
+      entries: [{ seq: 1, title: 'item', state: 'decide', text: '- do not ship\n1. ship\n---\n    literal code\n\ttabbed', fileCount: 0 }],
+      locale: 'en',
+    })!).body.elements[0].content as string;
+    expect(content).toContain('\n\\- do not ship');
+    expect(content).toContain('\n1\\. ship');
+    expect(content).toContain('\n\\---');
+    expect(content).toContain('\n&#32;   literal code');
+    expect(content).toContain('\n&#32;tabbed');
+  });
+
+  it('转义密集内容按二次序列化后的实际请求体预算降级', () => {
+    expect(formatBatchEchoCard({
+      header: 'batch', entries: [{ seq: 1, title: 'quotes', state: 'decide', text: '"'.repeat(7_000), fileCount: 0 }], locale: 'en',
+    })).toBeUndefined();
   });
 });
 

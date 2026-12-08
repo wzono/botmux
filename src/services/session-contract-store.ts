@@ -1,7 +1,8 @@
 import { mkdirSync, chmodSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
+import { openDatabaseSyncOrThrow, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
+import { withChatSessionCreationFenceSync, withChatSessionCreationTransactionSync } from './chat-deletion-guard.js';
 import { isOutputJournalAppId } from './universal-output-handoff.js';
 import type { TurnResultBinding, TurnResult, TurnDeliveryReceipt } from './turn-result.js';
 import {
@@ -68,6 +69,22 @@ const contractSchema = `
       CREATE TABLE IF NOT EXISTS runtime_bindings(session_key TEXT NOT NULL,binding_id TEXT NOT NULL,runtime_id TEXT NOT NULL,worker_id TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(session_key,binding_id));
       CREATE TABLE IF NOT EXISTS runtime_producers(session_key TEXT NOT NULL,runtime_id TEXT NOT NULL,worker_id TEXT NOT NULL,generation INTEGER NOT NULL,PRIMARY KEY(session_key,runtime_id,worker_id,generation));`;
 
+/** Positive format recognition for abandoned contract-only probe databases.
+ * Compare with the real creation schema so partial session migrations, extra
+ * backup tables, missing columns and unknown formats cannot be ignored. */
+export function isContractOnlyDatabase(db: DatabaseSyncLike): boolean {
+  const normalize = (sql: string) => sql.replace(/\bIF\s+NOT\s+EXISTS\b/gi, '').replace(/\s+/g, '').replace(/;$/, '');
+  const expected = new Map([...contractSchema.matchAll(/CREATE (?:TABLE|INDEX) IF NOT EXISTS ([a-z_]+)[^;]+;/g)]
+    .map(match => [match[1]!, normalize(match[0])]));
+  const objects = db.prepare("SELECT name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").all() as { name: string; sql: string | null }[];
+  const names = new Set(objects.map(object => object.name));
+  // Older complete contract stores predate this expression index. Its absence
+  // affects lookup speed, not the store format; all tables/columns and the
+  // other index must still match, and no additional user object is allowed.
+  return [...expected.keys()].every(name => name === 'contract_execution_turns' || names.has(name))
+    && objects.every(object => object.sql !== null && expected.get(object.name) === normalize(object.sql));
+}
+
 /** One transaction commits identity/state facts and the compatible read model.
  * Historic entities remain separate from the current runtime selection. */
 export class SessionContractStore {
@@ -87,7 +104,7 @@ export class SessionContractStore {
   }
   private set db(value: DatabaseSyncLike) { this.connection = value; }
   private transactionDepth = 0;
-  constructor(dataDir: string, readonly appId: string) {
+  constructor(private readonly dataDir: string, readonly appId: string) {
     sessionKey({ appId, sessionId: 'check' });
     const dir = join(dataDir, 'session-stores', appId); mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.filename = join(dir, 'sessions.db');
@@ -171,11 +188,13 @@ export class SessionContractStore {
   }
   private transaction<T>(work: () => T): T {
     if (this.transactionDepth) return work();
-    this.db.exec('BEGIN IMMEDIATE');
-    this.transactionDepth++;
-    try { const result = work(); this.db.exec('COMMIT'); return result; }
-    catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    finally { this.transactionDepth--; }
+    return withChatSessionCreationTransactionSync(() => {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.transactionDepth++;
+      try { const result = work(); this.db.exec('COMMIT'); return result; }
+      catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally { this.transactionDepth--; }
+    });
   }
   read(ref: ContractSessionRef): SessionContract | undefined {
     const row = this.db.prepare('SELECT value,revision FROM contracts WHERE session_key=?').get(sessionKey(ref)) as { value: string; revision: number } | undefined;
@@ -203,6 +222,16 @@ export class SessionContractStore {
     return (this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='runtime'").all(sessionKey(ref)) as Array<{ value: string }>)
       .map(row => JSON.parse(row.value) as RuntimeContract).filter(runtime => samePhysicalRuntimeIdentity(runtime.identity, source.identity)
         && (source.identity!.proof !== 'opaque' || runtime.worker.workerId === source.worker.workerId));
+  }
+  hasPendingRuntimeStart(ref: ContractSessionRef, afterEpoch?: number): boolean {
+    const worker = this.read(ref)?.worker;
+    if (!worker) return false;
+    const rows = this.db.prepare("SELECT e.value FROM runtime_bindings b JOIN entities e ON e.session_key=b.session_key AND e.id=b.runtime_id AND e.kind='runtime' WHERE b.session_key=? AND b.worker_id=? AND b.generation=? AND e.phase='starting'")
+      .all(sessionKey(ref), worker.workerId, worker.generation) as Array<{ value: string }>;
+    return rows.some(row => {
+      const runtime = JSON.parse(row.value) as RuntimeContract;
+      return afterEpoch === undefined || runtime.ref.epoch > afterEpoch;
+    });
   }
   hasPendingRuntimeReplacement(ref: ContractSessionRef, origin: RuntimeRef): boolean {
     const worker = this.read(ref)?.worker;
@@ -283,11 +312,19 @@ export class SessionContractStore {
     const hit = this.db.prepare('SELECT row FROM sessions WHERE session_id=?').get(ref.sessionId) as { row: string } | undefined;
     if (!hit) return;
     const row = JSON.parse(hit.row);
+    const wasActive = row.status === 'active';
     row.sessionContractRevision = state.revision;
     row.sessionLifecycle = state.lifecycle;
     row.status = state.lifecycle === 'closed' ? 'closed' : 'active';
     if (row.status === 'closed') row.closedAt ??= new Date().toISOString();
-    this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    const write = () => {
+      this.db.prepare('UPDATE sessions SET status=?,row=? WHERE session_id=?').run(row.status, JSON.stringify(row), ref.sessionId);
+    };
+    if (row.status === 'active' && !wasActive) {
+      withChatSessionCreationFenceSync(this.dataDir, row.chatId, sqliteTransactionIsOpen(this.db), write);
+      return;
+    }
+    write();
   }
   apply(ref: ContractSessionRef, event: ContractEvent, eventId: string = randomUUID(), expectedRevision?: number): ContractTransition {
     return this.transaction(() => this.applyInside(ref, event, eventId, expectedRevision));
@@ -704,8 +741,9 @@ export class SessionContractStore {
   }
   /** The live CLI of `from` became `to` without restarting. Attempts already
    * bound to `from` keep running in that process and stay on their runtime. */
-  continueRuntime(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef): void {
-    this.saveEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
+  continueRuntime(ref: ContractSessionRef, from: RuntimeRef, to: RuntimeRef, worker: WorkerRef, checkpoint = false): void {
+    if (checkpoint) this.saveVersionedEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
+    else this.saveEntity(ref, 'runtime_continuation', from.runtimeId, 'active', { from, to, worker });
   }
   /** Runtimes the live CLI of `from` became through `worker`'s in-process continuations, in order. */
   continuedRuntimes(ref: ContractSessionRef, from: RuntimeRef, worker: WorkerRef): RuntimeRef[] {

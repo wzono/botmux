@@ -33,6 +33,9 @@ import { MIN_POLL_REQUEST_BUDGET_MS } from './core/codex-poll-budget.js';
 import {
   CODEX_OUTPUT_LIMIT_ERROR_CODE,
   CODEX_CAPACITY_ERROR_CODE,
+  CODEX_CONNECTION_ERROR_CODE,
+  CODEX_UPSTREAM_ERROR_CODE,
+  codexTaskFailureCode,
   isCodexCapacityError,
   isExactCodexOutputLimitError,
 } from './services/codex-transcript.js';
@@ -40,6 +43,7 @@ import type { CodexServiceTier } from './services/codex-service-tier.js';
 import { validateCodexServiceTier, type CodexServiceTierCheck } from './services/codex-service-tier-catalog.js';
 import { pidIsSignalable } from './utils/process-alive.js';
 import { PROCESS_TABLE_MAX_BUFFER } from './utils/exec-limits.js';
+import type { CodexModelPinApply, CodexModelPinApplied } from './services/codex-model-selection.js';
 
 type Json = Record<string, any>;
 type LogFn = (msg: string) => void;
@@ -47,6 +51,15 @@ type LogFn = (msg: string) => void;
 function rpcTurnErrorCode(error: unknown, fallback = 'rpc_turn_failed'): string {
   if (isCodexCapacityError(error)) return CODEX_CAPACITY_ERROR_CODE;
   if (isExactCodexOutputLimitError(error)) return CODEX_OUTPUT_LIMIT_ERROR_CODE;
+  // Promote gateway-5xx / dropped-connection errors to the shared stable
+  // taxonomy even when the native RPC record carries a generic code (e.g.
+  // code=stream_error) that would otherwise shadow the transient message.
+  // Only the two transient codes are promoted; every other error keeps the
+  // historical code/message fallback below (auth, rate limit, unknown, …).
+  const classified = codexTaskFailureCode(error);
+  if (classified === CODEX_UPSTREAM_ERROR_CODE || classified === CODEX_CONNECTION_ERROR_CODE) {
+    return classified;
+  }
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
     const code = String(record.code ?? '').trim();
@@ -188,6 +201,12 @@ export interface CodexRpcEngineOpts {
   /** Override the per-request JSON-RPC timeout (default REQUEST_TIMEOUT_MS).
    *  Mainly for tests that assert the wedged-app-server recovery path. */
   requestTimeoutMs?: number;
+  /** Final synchronous launch fence, after all async preparation and immediately
+   *  before the real process spawn. A throw aborts startup without a child. */
+  beforeSpawn?: () => void;
+  /** Called synchronously after the app-server child exists, before readiness
+   *  or initialize. Lets the runtime record process ownership immediately. */
+  onAppServerSpawn?: (pid: number) => void;
   /** Called once if the app-server dies unexpectedly (not via stop()). The
    *  worker uses it to kill the now-orphaned `codex --remote` pane so the normal
    *  exit→daemon-refork→resume path re-engages RPC on a fresh app-server (P1). */
@@ -500,18 +519,22 @@ export class CodexRpcEngine {
   /** Spawn the app-server, connect, and complete the initialize handshake. */
   async start(): Promise<void> {
     await this.reapStaleAppServer();
+    if (this.closed) throw new Error('codex app-server start cancelled');
     const tierCheck = await (this.dependencies.validateServiceTier ?? validateCodexServiceTier)({
       cliBin: this.opts.cliBin,
       env: this.opts.env,
       model: this.opts.model,
       serviceTier: this.opts.serviceTier,
     });
+    if (this.closed) throw new Error('codex app-server start cancelled');
     if (!tierCheck.ok) throw new Error(`Codex service tier rejected: ${tierCheck.error}`);
     this.port = await findFreePort();
+    if (this.closed) throw new Error('codex app-server start cancelled');
     const featureArgs = (this.opts.appServerFeatures ?? []).flatMap(feature => ['--enable', feature]);
     const configArgs = [...(this.opts.appServerConfig ?? [])]
       .flatMap(value => ['-c', value]);
     const globalArgs = this.opts.bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : [];
+    this.opts.beforeSpawn?.();
     this.child = this.dependencies.spawnProcess(this.opts.cliBin, [...globalArgs, 'app-server', ...featureArgs, ...configArgs, '--listen', `ws://127.0.0.1:${this.port}`], {
       cwd: this.opts.cwd,
       env: this.opts.env,
@@ -521,6 +544,7 @@ export class CodexRpcEngine {
       detached: true,
     });
     this.child.unref(); // don't let the app-server keep the worker's loop alive
+    if (this.child.pid !== undefined) this.opts.onAppServerSpawn?.(this.child.pid);
     this.child.stderr?.on('data', (c: Buffer) => {
       this.lastStderr = (this.lastStderr + c.toString('utf8')).slice(-4000);
     });
@@ -552,7 +576,11 @@ export class CodexRpcEngine {
   /** Resume the persisted thread after a botmux reconnect (P0 resume-survival),
    *  so RPC mode stays engaged across daemon restarts instead of reverting to
    *  the paste path. */
-  async resumeThread(threadId: string): Promise<string> {
+  private appliedPin?: CodexModelPinApplied;
+
+  get appliedModelPin(): CodexModelPinApplied | undefined { return this.appliedPin; }
+
+  async resumeThread(threadId: string, applyPin?: CodexModelPinApply): Promise<string> {
     // forResume=true: a cold resume must NOT re-send ANY model-related override.
     // The codex/TraeX app-server sees any single override (model OR
     // model_reasoning_effort) as "caller is pinning config" and early-returns out
@@ -569,6 +597,19 @@ export class CodexRpcEngine {
     delete params.serviceName; // resume keeps the original thread's identity
     const r = await this.request('thread/resume', params);
     this.threadId = String(r?.thread?.id ?? threadId);
+    this.appliedPin = undefined;
+    if (applyPin) {
+      if (this.threadId !== threadId) throw new Error('Codex model pin resume changed the native thread');
+      // Restore the persisted model/provider/effort triple FIRST. Unlike a
+      // resume config override, a settings update changes only the requested
+      // fields and cannot reset the original provider to the process default.
+      await this.request('thread/settings/update', {
+        threadId,
+        model: applyPin.model,
+        ...(applyPin.reasoningEffort ? { effort: applyPin.reasoningEffort } : {}),
+      });
+      this.appliedPin = { ...applyPin, nativeSessionId: threadId };
+    }
     return this.threadId;
   }
 

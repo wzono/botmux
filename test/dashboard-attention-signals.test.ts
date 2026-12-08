@@ -27,6 +27,7 @@ import {
   publishSessionMessagePreviewPatch,
 } from '../src/core/session-activity.js';
 import { dashboardEventBus, type DashboardEvent } from '../src/core/dashboard-events.js';
+import { deriveSessionTaskStatus } from '../src/core/session-task-status.js';
 import { Aggregator } from '../src/dashboard/aggregator.js';
 import { fillNativeTopicId } from '../src/core/native-topic-id.js';
 import { attentionWaitSince } from '../src/dashboard/web/ui.js';
@@ -84,6 +85,20 @@ describe('attention signals', () => {
     const quiet = composeRowFromActive(makeDs());
     expect(quiet.pendingRepo).toBe(false);
     expect(quiet.tuiPromptActive).toBe(false);
+  });
+
+  it('restored rows retain an in-flight blocker and its human-readable reason', () => {
+    const ds = makeDs();
+    ds.session.lastMessageAt = new Date(1000).toISOString();
+    ds.session.lastTurn = { turnId: 'old', outcome: 'delivered', at: 900, summary: '上一轮' };
+    ds.session.turnDeliveryBlocks = {
+      current: { at: 1100, messageId: 'om_block', reason: '缺生产库权限' },
+    };
+    const row = composeRowFromPersistedActive(ds.session);
+    expect(row.turnDeliveryBlocks).toEqual(ds.session.turnDeliveryBlocks);
+    expect(deriveSessionTaskStatus(row, 1200)).toEqual({
+      kind: 'needs_you', reason: 'attention', detail: '缺生产库权限', at: 1100,
+    });
   });
 
   it('composeRowFromActive exposes live background work for the kanban keep-on-board rule', () => {
@@ -273,6 +288,10 @@ describe('attention signals', () => {
           previewBotState: null,
           queuedActivationPending: null,
           queuedActivationTailCount: null,
+          // #4053 waiting projection is cleared explicitly on close.
+          waiting: null,
+          // PR #4131 follow-up: the boot-local restore-failure marker is cleared too.
+          restoreFailed: null,
         },
       },
     }]);
@@ -359,7 +378,14 @@ describe('attention signals', () => {
       type: 'session.update',
       body: {
         sessionId: 'sess-1',
-        patch: { pendingRepo: false, tuiPromptActive: true, agentAttention: null },
+        // The tuiPromptCardId fixture derives the user_input wait projection;
+        // timestamps are clock-derived, so assert the reason contract only.
+        patch: {
+          pendingRepo: false,
+          tuiPromptActive: true,
+          agentAttention: null,
+          waiting: expect.objectContaining({ reason: 'user_input' }),
+        },
       },
     });
   });

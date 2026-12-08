@@ -23,15 +23,27 @@ export class AntigravitySessionLog {
   private offset = 0;
   private inode: string | undefined;
   private tail = '';
+  private soleStreamId: string | null | undefined;
   private state: {
     currentId?: string;
     fork?: { parentId: string; childId: string };
     sideQuestion?: { conversationId: string; outcome: string };
   } = {};
 
-  constructor(sessionId: string, root = join(homedir(), '.gemini', 'antigravity-cli')) {
+  constructor(
+    sessionId: string,
+    root = join(homedir(), '.gemini', 'antigravity-cli'),
+    options: { startAtEnd?: boolean } = {},
+  ) {
     this.path = antigravitySessionLogPath(sessionId, root);
     mkdirSync(dirname(this.path), { recursive: true });
+    if (options.startAtEnd) {
+      try {
+        const stat = statSync(this.path);
+        this.offset = stat.size;
+        this.inode = `${stat.dev}:${stat.ino}`;
+      } catch { /* A cold spawn may not have created its log yet. */ }
+    }
   }
 
   /** True once `agy --log-file` has created and written to this native log. */
@@ -43,11 +55,24 @@ export class AntigravitySessionLog {
     }
   }
 
+  /** A fresh process's single observed conversation. A switch or unread gap
+   * leaves first-submit busy grace on its conservative timeout. */
+  readSoleStreamId(): string | undefined {
+    this.read();
+    if (!this.soleStreamId || this.tail) return undefined;
+    try {
+      const stat = statSync(this.path);
+      if (this.inode === `${stat.dev}:${stat.ino}` && stat.size === this.offset) return this.soleStreamId;
+    } catch { /* Missing or unreadable log is not evidence of a single stream. */ }
+    return undefined;
+  }
+
   read(): Readonly<typeof this.state> {
     try {
       const stat = statSync(this.path);
       const inode = `${stat.dev}:${stat.ino}`;
       if (inode !== this.inode || stat.size < this.offset) {
+        if (this.offset > 0 || stat.size > 256 * 1024) this.soleStreamId = null;
         this.inode = inode;
         this.offset = Math.max(0, stat.size - 256 * 1024);
         this.tail = '';
@@ -63,7 +88,12 @@ export class AntigravitySessionLog {
         this.tail = lines.pop() ?? '';
         for (const line of lines) {
           const stream = STREAM.exec(line);
-          if (stream) this.state.currentId = stream[1]!;
+          if (stream) {
+            this.state.currentId = stream[1]!;
+            const normalized = stream[1]!.toLowerCase();
+            if (this.soleStreamId === undefined) this.soleStreamId = normalized;
+            else if (this.soleStreamId !== normalized) this.soleStreamId = null;
+          }
           const fork = FORK.exec(line);
           if (fork) this.state.fork = { parentId: fork[1]!, childId: fork[2]! };
           const side = SIDE_QUESTION.exec(line);

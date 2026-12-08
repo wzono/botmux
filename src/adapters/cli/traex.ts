@@ -31,27 +31,19 @@ import {
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay } from '../../utils/timing.js';
 import { stripAnsiScreenText } from '../../utils/idle-detector.js';
+import { traexPendingAsyncQuestionVisible, traexQuestionFlowVisible } from '../../utils/traex-question-page.js';
 import {
   traexModelPickerPage,
-  traexActiveEmptyComposerReady,
   traexRestoredComposerReady,
   traexSessionRenameSurface,
   traexViewportFooterBusy,
-  TRAEX_PROGRESS_PATTERN,
+  traexCurrentActivityRows,
+  traexCurrentFooterState,
+  traexCapacityQueueVisible,
   TRAEX_SPINNER_FRAMES,
   TRAEX_SPINNER_LABELS,
 } from './traex-footer.js';
-export { TRAEX_SPINNER_LABELS } from './traex-footer.js';
-
-/** A foreground shell adds a suffix and optional native tip below its status
- * row. Remove only those recorded cells before the existing empty-composer
- * admission check; a queue, permission page, draft or picker stays rejected. */
-export function traexPreemptionComposerReady(screen: string): boolean {
-  const rows = stripAnsiScreenText(screen).trimEnd().split(/\r?\n/);
-  const normalized = rows.filter(row => !/^  └ Tip: Use \/raw to toggle copy-friendly raw scrollback\.$/.test(row))
-    .map(row => row.replace(/ · \d+ shells? running… · \/ps to manage$/, ''));
-  return traexActiveEmptyComposerReady(normalized.join('\n'));
-}
+export { TRAEX_SPINNER_LABELS, traexCapacityQueueVisible } from './traex-footer.js';
 import { probeTraexHookTrustSupport, TRAEX_HOOK_TRUST_FLAG, TRAEX_HOOK_TRUST_MIN_VERSION, TRAEX_PROGRAM_STATUS_MIN_VERSION } from './traex-version.js';
 
 /**
@@ -196,75 +188,17 @@ export function traeMigrationDoneMarkers(env: NodeJS.ProcessEnv = process.env): 
 const TRAEX_QUEUE_STATIC_ARMS = [
   'Queued for capacity',
   'Queued for next turn',
+  'Queued[ \\t]*[·•][ \\t]*lower priority',
   'esc to interrupt',
-  "Too many requests right now\\. You're in the queue",
+  "Too many (?:current )?requests(?: right now)?\\. (?:You're in the queue|Your queue position is)",
 ];
-
-/** Capacity-only evidence for the experimental auto-model pool.
- *
- * This is deliberately narrower than TRAEX_ACTIVE_BUSY_PATTERN: ordinary
- * working labels, `Queued for next turn`, and generic interrupt footers must
- * never rotate a model. The worker also requires an exact active managed turn
- * before acting on this display-only signal.
- */
-const TRAEX_CAPACITY_QUEUE_PATTERN = new RegExp(
-  [
-    `^[ \\t]*[${TRAEX_SPINNER_FRAMES}⋄✧◇✦❖◈◆][ \\t]+Queued for capacity[ \\t]+\\([^\\r\\n]*esc to interrupt\\)[ \\t]*$`,
-    `^[ \\t]*(?:[└├│][ \\t]*)?Too many requests right now\\. You're in the queue(?: at position[ \\t]+\\d+)?\\.[ \\t]*$`,
-  ].join('|'),
-  'im',
-);
-
-/** The native pending-input panel can push live activity above the final
- * twelve rows. Only skip a verified panel between its exact header and the
- * bottom composer/footer; quoted or arbitrary history keeps the narrow scan. */
-function traexCurrentActivityRows(screen: string): string[] {
-  const rows = screen.trimEnd().split(/\r?\n/);
-  let composer = rows.length - 1;
-  while (composer >= 0 && !/^[›❯](?:[ \t]|$)/.test(rows[composer]!)) composer--;
-  if (composer >= 0) {
-    const footer = rows.slice(composer + 1).filter(row => row.trim());
-    if (/^[ \t]*─+[ \t]*$/.test(footer[0] ?? '')) footer.shift();
-    const nativeFooter = footer.length >= 1 && footer.length <= 2
-      && /^[ \t]*\S[^│\r\n]* · (?:[^│\r\n]* · )?Context (?:\d+% (?:left|used)|[—–-])(?: · [^\r\n]*)?[ \t]*$/.test(footer[0]!)
-      && (footer.length === 1 || /^[ \t]*(?:☢ )?(?:Full Access|Read Only|Auto|Default)[^\r\n]* · (?:\? for shortcuts|← for agents)/.test(footer[1]!));
-    if (nativeFooter) {
-      let sawInput = false;
-      for (let index = composer - 1; index >= 0; index--) {
-        const row = rows[index]!;
-        if (/^Send after tool call[ \t]+[·•][ \t]+esc to interrupt and send[ \t]+[·•][ \t]+↑ to edit[ \t]*$/.test(row)) {
-          if (sawInput) return rows.slice(0, index).slice(-12);
-          break;
-        }
-        if (/^[›❯](?:[ \t]|$)/.test(row)) sawInput = true;
-        else if (!/^[ \t]*$|^[ \t]*─+[ \t]*$|^ {2}\S/.test(row)) break;
-      }
-    }
-  }
-  return rows.slice(-12);
-}
-
-function traexCurrentFooterState(screen: string): 'capacity' | 'progress' | 'other' | undefined {
-  // In no-alt-screen mode an earlier queue row can remain above the current
-  // thinking row. The latest activity, rather than elapsed time, wins.
-  for (const row of traexCurrentActivityRows(screen).reverse()) {
-    if (TRAEX_PROGRESS_PATTERN.test(row)) return 'progress';
-    if (TRAEX_CAPACITY_QUEUE_PATTERN.test(row)) return 'capacity';
-    if (/Queued for next turn/.test(row)) return 'other';
-  }
-  return undefined;
-}
-
-export function traexCapacityQueueVisible(screen: string): boolean {
-  return !!screen && traexCurrentFooterState(screen) === 'capacity';
-}
 
 export function traexCapacityQueuePosition(screen: string): number | undefined {
   if (!traexCapacityQueueVisible(screen)) return undefined;
   const match = traexCurrentActivityRows(screen).join('\n').match(
-    /^[ \t]*(?:[└├│][ \t]*)?Too many requests right now\. You're in the queue at position[ \t]+(\d+)\.[ \t]*$/im,
+    /^[ \t]*(?:[└├│][ \t]*)?Too many (?:current )?requests(?: right now)?\. (?:You're in the queue at position[ \t]+(\d+)|Your queue position is[ \t]+(\d+))\.?[ \t]*$/im,
   );
-  const position = match ? Number(match[1]) : undefined;
+  const position = match ? Number(match[1] ?? match[2]) : undefined;
   return Number.isSafeInteger(position) && position! >= 0 ? position : undefined;
 }
 
@@ -311,6 +245,28 @@ const TRAEX_ACTIVE_BUSY_PATTERN = new RegExp(
   ].join('|'),
   'i',
 );
+
+/** An empty composer does not prove that native queued input disappeared.
+ * Require the initialized footer and reject current activity, a question
+ * flow and the native send-after-tool-call panel before clearing quarantine. */
+export function traexScreenShowsNoPendingInput(screen: string): boolean {
+  const clean = stripAnsiScreenText(screen);
+  if (!traexRestoredComposerReady(clean, { requireThreadReady: true })
+    || traexQuestionFlowVisible(clean) || traexPendingAsyncQuestionVisible(clean)
+    || TRAEX_ACTIVE_BUSY_PATTERN.test(traexCurrentActivityRows(clean).join('\n'))) return false;
+  const rows = clean.trimEnd().split(/\r?\n/);
+  let composer = rows.length - 1;
+  while (composer >= 0 && !/^[›❯](?:[ \t]|$)/.test(rows[composer]!)) composer--;
+  for (let index = composer - 1; index >= 0; index--) {
+    const row = rows[index]!;
+    // Narrow panes wrap the native panel header. Recognizable fragments must
+    // fail closed; an unrelated row merely ends the panel-owned region.
+    if (/^(?:Send after(?:[ \t]+tool(?:[ \t]|$)|[ \t]*$)|and send(?:[ \t]*$|[ \t]+[·•↑]))|\besc to interrupt and send\b|↑ to edit[ \t]*$/.test(row)) return false;
+    if (/^[›❯](?:[ \t]|$)/.test(row)) continue;
+    if (!/^[ \t]*$|^[ \t]*─+[ \t]*$|^ {2}\S/.test(row)) break;
+  }
+  return true;
+}
 
 /**
  * Pre-idle static-busy latch for the capacity-queue screen (ZMX gap).
@@ -443,7 +399,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         // codex's config schema; disable at the process level, never user-global.
         return [
           ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
-          '--remote', remoteWsUrl, 'resume', '--no-alt-screen', '-c', 'check_for_update_on_startup=false',
+          '--remote', remoteWsUrl, 'resume', '--no-alt-screen',
+          '-c', 'check_for_update_on_startup=false',
+          // Process-scoped only. A post-turn ghost suggestion is not user input,
+          // but stripped of its dim style it looks like an unsubmitted draft.
+          '-c', 'tui.prompt_suggestions=false',
           ...modelNudgeArgs, remoteThreadId,
         ];
       }
@@ -464,6 +424,11 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
           ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
         ] : []),
         '--no-alt-screen',
+        // Never write ~/.trae/traecli.toml. TRAE's next-prompt suggestion is
+        // ghost text; once ANSI is stripped BotMux can hold the real message
+        // behind it. The static placeholder still renders, and delivery still
+        // refuses a normal-intensity draft.
+        '-c', 'tui.prompt_suggestions=false',
         ...modelNudgeArgs,
         ...goalEnvConfigArgs(),
       ];
@@ -775,6 +740,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // A missing history receipt is ambiguous: block successors in this backend
     // generation and never replay the unconfirmed message automatically.
     quarantineUnconfirmedSubmits: true,
+    screenShowsNoPendingInput: traexScreenShowsNoPendingInput,
     // OSC 7501 (`ESC]7501;state=…:app=traecli ESC\`), sent unprompted on any
     // TTY incl. tmux (no `7501;?` probe). 0.214.1 is the first release that
     // reports; 0.213.1 sends none. Recorded on 0.214.1, tmux and PTY:

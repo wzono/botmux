@@ -32,12 +32,16 @@ export interface AskApiBody {
   /** Caller kind ('hook' | 'explicit' | …) namespacing the identity so an
    *  explicit `botmux ask` can't re-claim a hook ask's card. Optional. */
   originKind?: string;
+  /** Daemon-internal adapter classification; parseAskBody deliberately rejects
+   *  this key from IPC rather than trusting a caller-supplied safety label. */
+  permissionRequest?: boolean;
   /** 显式 `botmux ask --mention <open_id>` 请求 @ 的人。只是请求：daemon 核实是本应用
    *  通讯录里的真人后才画进卡片（见 verifiedAskMention）。 */
   mentionedOpenId?: string;
   acknowledge?: boolean;
   asyncUserInput?: CodexAsyncUserInput;
-  /** Optional narrowing only; never grants talk/approval authority. */
+  /** Narrows ordinary respondents; the host-verified task owner retains access.
+   * Never grants talk/approval authority. */
   answererOpenId?: string;
   asyncFailure?: 'limit' | 'invalid_questions';
 }

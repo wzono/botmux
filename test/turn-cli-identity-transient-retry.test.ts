@@ -27,10 +27,23 @@ vi.mock('../src/services/bytedcli-auth.js', () => ({
   renewBytedcliJwts: vi.fn(async () => null),
   mintBytedcliJwts: vi.fn(async () => null),
   beginBytedcliLogin: vi.fn(async () => ({ authUrl: 'https://cloud.example.test/local', completeToken: 'tok' })),
+  bytedcliHomeFor: (openId: string) => join(dir, 'bytedcli-home', openId),
+  bytedcliLoginFingerprint: () => undefined,
+  bytedcliAccountBindingFingerprint: () => undefined,
+  parseEnvelope: () => null,
+  serializedCredentialWork: async (_openId: string, run: () => Promise<unknown>) => run(),
 }));
 let authEpoch = 0;
+const epochRoot = join(tmpdir(), 'botmux-transient-retry-cli-auth-epoch');
 vi.mock('../src/services/cli-auth-epoch.js', () => ({
   readCliAuthEpoch: () => authEpoch,
+  bumpCliAuthEpoch: () => ++authEpoch,
+  cliAuthEpochAllows: () => true,
+  cliAuthEpochChangedAt: () => Number.NEGATIVE_INFINITY,
+  withCliAuthEpochLock: (_key: string, fn: (epoch: number) => unknown) => fn(authEpoch),
+  stampCliAuthEpoch: () => undefined,
+  CLI_AUTH_EPOCH_ROOT: epochRoot,
+  captureCliAuthEpochFile: (key: string) => ({ path: join(epochRoot, key), epoch: authEpoch }),
 }));
 vi.mock('../src/services/lark-cli-auth.js', () => ({
   resolveLarkCliHomeForTurn: vi.fn(async () => null),
@@ -720,7 +733,10 @@ describe('transient local bytedcli refusal within a turn', () => {
     expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='local-recovered-jwt'");
     expect(current('codebase')).not.toContain("BOTMUX_IDENTITY_MODE='denied'");
     expect(localTrackRenewal).toHaveBeenCalledTimes(1);
-    expect(localTrackRenewal).toHaveBeenCalledWith(expect.objectContaining({ validateBeforeWrite }));
+    const renewalFence = localTrackRenewal.mock.calls.at(-1)![0].validateBeforeWrite;
+    expect(renewalFence()).toBe(true);
+    validateBeforeWrite.mockReturnValue(false);
+    expect(renewalFence()).toBe(false);
 
     // Recovered: no further mints on later calls.
     later();
@@ -733,7 +749,10 @@ describe('transient local bytedcli refusal within a turn', () => {
     const validateBeforeWrite = vi.fn(() => true);
     await prepareLocal({ validateBeforeWrite });
     expect(current()).toContain("BYTEDCLI_USER_CLOUD_JWT='initial-local-jwt'");
-    expect(localTrackRenewal).toHaveBeenCalledWith(expect.objectContaining({ validateBeforeWrite }));
+    const renewalFence = localTrackRenewal.mock.calls.at(-1)![0].validateBeforeWrite;
+    expect(renewalFence()).toBe(true);
+    validateBeforeWrite.mockReturnValue(false);
+    expect(renewalFence()).toBe(false);
   });
 
   it('stops retrying after TRANSIENT_REFUSAL_MAX_RETRIES while the local provider stays unavailable', async () => {

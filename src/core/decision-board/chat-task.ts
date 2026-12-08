@@ -9,14 +9,20 @@ import {
 } from '../session-task-status.js';
 import { isEndedState } from './hints.js';
 import type { BoardItem, BoardLink } from './model.js';
+import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink } from './notice-card.js';
 
 export type ChatTaskKind = 'needs_you' | 'interrupted' | 'working' | 'unreadable' | 'delivered' | 'idle' | 'closed' | 'no_session';
 
 /** 汇总里各状态的先后顺序。 */
 export const CHAT_TASK_KINDS: readonly ChatTaskKind[] = ['needs_you', 'interrupted', 'working', 'unreadable', 'delivered', 'idle', 'closed', 'no_session'];
 
-export interface ChatTaskState {
+export interface ChatTaskScope {
   chatId: string;
+  /** Native Lark topic id (`omt_…`); absent means aggregate the whole chat. */
+  threadId?: string;
+}
+
+export interface ChatTaskState extends ChatTaskScope {
   kind: ChatTaskKind;
   /** needs_you 的原因。 */
   reason?: NeedsYouReason;
@@ -113,6 +119,34 @@ export function itemChatIds(item: Pick<BoardItem, 'primaryChat'>, links: readonl
   return ids.filter(id => id !== stewardChatId);
 }
 
+export function chatTaskScopeKey(scope: ChatTaskScope): string {
+  return scope.threadId ? `${scope.chatId}/${scope.threadId}` : scope.chatId;
+}
+
+/**
+ * 事项要看的聊天作用域：chat 链接保留整群语义；thread 链接只读对应原生话题。
+ * 同一 chat 可同时存在整群与多个 thread 作用域，彼此不去重合并。
+ */
+export function itemChatScopes(item: Pick<BoardItem, 'primaryChat'>, links: readonly BoardLink[], stewardChatId?: string): ChatTaskScope[] {
+  const scopes: ChatTaskScope[] = [];
+  const add = (scope: ChatTaskScope, front = false): void => {
+    if (scope.chatId === stewardChatId) return;
+    const key = chatTaskScopeKey(scope);
+    if (scopes.some(existing => chatTaskScopeKey(existing) === key)) return;
+    if (front) scopes.unshift(scope);
+    else scopes.push(scope);
+  };
+  for (const link of links) {
+    if (link.kind === 'chat') add({ chatId: link.ref });
+    else if (link.kind === 'thread') {
+      const [chatId, threadId] = link.ref.split('/');
+      if (chatId && threadId) add({ chatId, threadId });
+    }
+  }
+  if (item.primaryChat) add({ chatId: item.primaryChat }, true);
+  return scopes;
+}
+
 export type TaskHintKind = 'task_needs_you' | 'task_interrupted' | 'task_delivered';
 
 export interface TaskHint {
@@ -206,6 +240,25 @@ export function formatTaskNotice(entries: readonly TaskNoticeEntry[], locale: Lo
   const more = entries.length - shown.length;
   if (more > 0) lines.push(zh ? `另有 ${more} 条，见看板。` : `${more} more on the board.`);
   return [head, ...lines].join('\n');
+}
+
+/** 群内展示卡片；{@link formatTaskNotice} 仍是管家 prompt 与发送失败时的原文。 */
+export function formatTaskNoticeCard(entries: readonly TaskNoticeEntry[], locale: Locale): string | undefined {
+  const zh = locale !== 'en';
+  const shown = entries.slice(0, TASK_NOTICE_MAX_ENTRIES);
+  const lines = shown.map(e => {
+    const label = TASK_HINT_LABELS[locale][e.hint.kind];
+    const where = e.chatText ? (zh ? `（${oneLine(e.chatText, 40)}）` : ` (${oneLine(e.chatText, 40)})`) : '';
+    const what = e.hint.summary ?? e.hint.detail;
+    return `${noticeItemLink(e.seq, e.title, e.link)} — ${escapeNoticeMarkdown(`${label}${where}${what ? `${zh ? '：' : ': '}${oneLine(what)}` : ''}`)}`;
+  });
+  const more = entries.length - shown.length;
+  if (more > 0) lines.push(zh ? `另有 ${more} 条，见看板。` : `${more} more on the board.`);
+  return compactNoticeCard({
+    title: zh ? `决策看板 · 子任务（${entries.length} 条）` : `Decision board · subtasks (${entries.length})`,
+    lines,
+    footer: zh ? '仅提示，状态未改' : 'Hints only; no state was changed',
+  });
 }
 
 /** 送进管家会话的正文：通知 + 处理指引。 */

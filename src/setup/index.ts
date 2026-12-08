@@ -6,7 +6,8 @@
  * - tmux is required (PTY 退役): when it's GENUINELY ABSENT and a bot wants the
  *   tmux backend, cli.ts hard-fails `start`/`restart` (non-zero exit, no pm2
  *   spawn) — see shouldHardFailStartupForMissingTmux. A present-but-broken tmux
- *   degrades gracefully via the per-session worker gate instead.
+ *   degrades gracefully via the per-session worker gate instead. It is only
+ *   probed/installed when a configured bot resolves to the tmux backend.
  * - fonts are nice-to-have: failures only print a warning.
  * - herdr is on-demand: only runs when at least one bot in bots.json has
  *   `backendType: 'herdr'`. Avoids dragging an extra binary onto every host.
@@ -72,6 +73,29 @@ export function shouldHardFailStartupForMissingTmux(opts: {
   if (opts.tmuxInstalled) return false;
   if (opts.tmuxBinaryPresent) return false;
   return opts.anyBotWantsTmux;
+}
+
+/**
+ * Whether the startup dependency bootstrap must probe (and possibly install)
+ * tmux. Demand comes from two independent sources:
+ *  1. the current bots.json resolution (`botBackends`, same mapping the hard-fail
+ *     gate uses);
+ *  2. active persisted sessions stamped `backendType: 'tmux'`. Restart recovery
+ *     honors the stamp written at spawn (`getSessionPersistentBackendType`
+ *     precedence: `session.backendType` survives restart even when the bot's
+ *     current config moved to pty/hc), so a fleet with no tmux-configured bot
+ *     can still have tmux sessions that cold-resume on the next message.
+ * `activeSessionBackends === null` means the session store could not be read;
+ * keep the historical always-probe posture in that case (the probe itself is
+ * non-fatal when tmux is present and the hard-fail gate still decides).
+ */
+export function resolveTmuxRequired(
+  botBackends: readonly (string | undefined)[],
+  activeSessionBackends: readonly (string | undefined)[] | null,
+): boolean {
+  if (botBackends.some(backend => backend === 'tmux')) return true;
+  if (activeSessionBackends === null) return true;
+  return activeSessionBackends.some(backend => backend === 'tmux');
 }
 
 /**
@@ -148,17 +172,24 @@ function anyBotWantsHc(defaultBackend: string | undefined = process.env.BACKEND_
   return readBotsJsonRaw().some(bot => !!bot && typeof bot === 'object' && (bot.backendType ?? defaultBackend) === 'hc');
 }
 
-export async function ensureDependencies(): Promise<DependenciesReport> {
+export async function ensureDependencies(options: { tmuxRequired?: boolean } = {}): Promise<DependenciesReport> {
   const platform = detectPlatform();
 
-  // tmux: REQUIRED (PTY 退役). PTY is no longer an automatic fallback, so a
-  // host without functional tmux can't start sessions unless the operator
-  // explicitly opts into the PTY escape hatch (BACKEND_TYPE=pty). Surface this
-  // loudly instead of pretending "常规对话不受影响" — that was true under the
-  // old silent-fallback behavior and is now misleading.
-  const tmux = await ensureTmux(platform);
+  // tmux: REQUIRED (PTY 退役) for bots on the tmux backend. PTY is no longer an
+  // automatic fallback, so a host without functional tmux can't start those
+  // sessions unless the operator explicitly opts into the PTY escape hatch
+  // (BACKEND_TYPE=pty). Surface this loudly instead of pretending
+  // "常规对话不受影响" — that was true under the old silent-fallback behavior
+  // and is now misleading. A fleet with no tmux-backend bot neither probes nor
+  // installs it.
+  const tmuxRequired = options.tmuxRequired !== false;
+  const tmux: TmuxResult = tmuxRequired
+    ? await ensureTmux(platform)
+    : { installed: false, freshInstall: false, reason: 'not required by configured backends' };
   const ptyOptIn = (process.env.BACKEND_TYPE ?? '').toLowerCase() === 'pty';
-  if (tmux.installed) {
+  if (!tmuxRequired) {
+    // Nothing to report: no configured bot uses the tmux backend.
+  } else if (tmux.installed) {
     if (!tmux.freshInstall) console.log(`✓ tmux ${tmux.version} (existing)`);
     // Advisory only: a tmux that passed the functional probe keeps working.
     const advice = tmuxRecommendationWarning(tmux.version, getDefaultLocale());
@@ -271,4 +302,112 @@ function reportHerdrIntegrations(r: HerdrIntegrationResult): void {
       `⚠️  以下 CLI 暂无官方 herdr integration（herdr 仍可用，但仅靠屏幕启发式检测状态）: ${r.unsupportedCliIds.join(', ')}`,
     );
   }
+}
+
+export interface BotStartDependencyInput {
+  effectiveBackend: string;
+  cliId?: CliId;
+  isApiOnly?: boolean;
+  /** True on 0->1 transition (no bot daemon currently online). */
+  isFirstBotTransition: boolean;
+  ptyOptIn: boolean;
+  quiet?: boolean;
+  installTimeoutMs?: number;
+  /** Skip network font downloads in fenced test runs. */
+  skipFontsDownload?: boolean;
+  platform?: NodeJS.Platform;
+}
+
+export type BotStartDependencyResult =
+  | { ok: true }
+  | { ok: false; reason: 'dependency_missing'; message: string };
+
+export interface BotStartDependencyOverrides {
+  ensureTmux?: typeof ensureTmux;
+  ensureFonts?: typeof ensureFonts;
+  ensureHerdr?: typeof ensureHerdr;
+  ensureHerdrIntegrations?: typeof ensureHerdrIntegrations;
+  checkHcDependency?: typeof checkHcDependency;
+}
+
+/**
+ * Single-bot dependency preflight for `botmux start-bot`.
+ *
+ * Mirrors `ensureSystemDependencies()` for the 0->1 transition after a 0-bot
+ * `--allow-empty` start skipped cold dependency provisioning, without ever
+ * calling `process.exit()` or polluting `--json` stdout.
+ */
+export async function ensureBotStartDependencies(
+  input: BotStartDependencyInput,
+  overrides: BotStartDependencyOverrides = {},
+): Promise<BotStartDependencyResult> {
+  const quiet = input.quiet === true;
+  const installTimeoutMs = input.installTimeoutMs ?? 90_000;
+  const runEnsureTmux = overrides.ensureTmux ?? ensureTmux;
+  const runEnsureFonts = overrides.ensureFonts ?? ensureFonts;
+  const runEnsureHerdr = overrides.ensureHerdr ?? ensureHerdr;
+  const runEnsureHerdrIntegrations = overrides.ensureHerdrIntegrations ?? ensureHerdrIntegrations;
+  const runCheckHc = overrides.checkHcDependency ?? checkHcDependency;
+
+  if (input.effectiveBackend === 'tmux' && !input.ptyOptIn) {
+    try {
+      const tmux = await runEnsureTmux(undefined, {
+        quiet,
+        installTimeoutMs,
+        aptUpdateTimeoutMs: 30_000,
+      });
+      if (shouldHardFailStartupForMissingTmux({
+        tmuxInstalled: tmux.installed,
+        tmuxBinaryPresent: tmux.binaryPresent === true,
+        anyBotWantsTmux: true,
+        ptyOptIn: input.ptyOptIn,
+      })) {
+        const parts = ['tmux 未安装，无法启动默认 tmux 后端的机器人。'];
+        if (tmux.manualCommand) parts.push(`请先安装：${tmux.manualCommand}`);
+        else if (tmux.reason) parts.push(tmux.reason);
+        parts.push('或在应急场景设置 BACKEND_TYPE=pty（或将机器人 backendType 设为 "pty"）。');
+        return {
+          ok: false,
+          reason: 'dependency_missing',
+          message: parts.join(' '),
+        };
+      }
+    } catch {
+      // Internal probe errors degrade gracefully to per-session checks (PR#249).
+    }
+  } else if (input.effectiveBackend === 'hc') {
+    try {
+      const hc = runCheckHc();
+      if (!hc.availability.ok && !hc.binaryPresent) {
+        return {
+          ok: false,
+          reason: 'dependency_missing',
+          message: `herdr-core (hc) 不可用：${hc.availability.reason}。请安装 >= ${HC_MIN_VERSION.join('.')} 到 ${join(hcBotmuxRoot(), 'bin', 'herdr-core')}、PATH 或通过 BOTMUX_HC_BIN 指定路径。`,
+        };
+      }
+    } catch {
+      // Probe exception is non-fatal.
+    }
+  } else if (input.effectiveBackend === 'herdr') {
+    try {
+      const herdr = await runEnsureHerdr({ quiet, installTimeoutMs });
+      if (herdr.installed) {
+        const integrations = await runEnsureHerdrIntegrations([input.cliId ?? 'claude-code']);
+        if (!quiet) reportHerdrIntegrations(integrations);
+      }
+    } catch {
+      // herdr bootstrap is best-effort (matches ensureDependencies).
+    }
+  }
+
+  const platform = input.platform ?? process.platform;
+  if (input.isFirstBotTransition && !input.isApiOnly && platform !== 'darwin' && !input.skipFontsDownload) {
+    try {
+      await runEnsureFonts(undefined, { quiet: true, downloadTimeoutMs: 10_000 });
+    } catch {
+      // Fonts are nice-to-have and never block bot startup.
+    }
+  }
+
+  return { ok: true };
 }

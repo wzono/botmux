@@ -20,6 +20,9 @@ if (args[0] !== 'app-server') {
 const logPath = process.env.FAKE_CODEX_LOG;
 const pidPath = process.env.FAKE_CODEX_PID_PATH;
 const behavior = process.env.FAKE_CODEX_BEHAVIOR ?? 'success';
+const persistedNamePath = process.env.FAKE_CODEX_PERSISTED_NAME_PATH;
+const firstNameWriteFault = process.env.FAKE_CODEX_FIRST_NAME_WRITE_FAULT;
+const startReleasePath = process.env.FAKE_CODEX_START_RELEASE;
 const previewDelayReads = Number(process.env.FAKE_CODEX_PREVIEW_DELAY_READS ?? '0');
 const threadNotLoadedReads = Number(process.env.FAKE_CODEX_THREAD_NOT_LOADED_READS ?? '0');
 const updatedDelayReads = Number(process.env.FAKE_CODEX_UPDATED_DELAY_READS ?? '0');
@@ -71,7 +74,8 @@ let inputBuffer = '';
 let turnAttempt = 0;
 let threadReadAttempt = 0;
 let nameSetSeen = false;
-let currentThreadName;
+let nameWriteAttempt = 0;
+let currentThreadName = process.env.FAKE_CODEX_INITIAL_TITLE;
 let goalTurn = null;
 let reconciledTurn = null;
 let activeTurn;
@@ -177,6 +181,37 @@ function completeTurn(request) {
       params: { threadId, turnId, tool: 'forbidden-test-tool' },
     });
   }
+  if (behavior.startsWith('permission-')) {
+    // A real approval follows model output; never let it share the turn/start response's chunk.
+    setTimeout(() => {
+      pendingUserInput = { threadId, turnId,
+        requestId: behavior === 'permission-zero-interrupt-reject-duplicate' ? 0 : 9300 + turnAttempt };
+      const params = { threadId: behavior === 'permission-foreign' ? 'other-thread' : threadId,
+        turnId, itemId: 'tool-permission', command: 'echo approved-once', cwd: process.cwd() };
+      const fileChange = behavior.startsWith('permission-file');
+      if (fileChange && behavior !== 'permission-file-missing') {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/native-permission.txt', kind: { type: 'update' }, diff: '-old\n+new' }] } });
+      }
+      write({ id: pendingUserInput.requestId,
+        method: fileChange ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-duplicate') write({ id: pendingUserInput.requestId,
+        method: 'item/commandExecution/requestApproval', params });
+      if (behavior === 'permission-cancelled') setTimeout(() => {
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined;
+      }, 200);
+      // app-server settled the request itself; the native turn stays open.
+      if (behavior === 'permission-resolved') {
+        const { requestId } = pendingUserInput;
+        setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+      }
+      if (behavior === 'permission-file-changed') setTimeout(() => {
+        notify('item/started', { threadId, turnId, item: { id: params.itemId, type: 'fileChange', status: 'inProgress',
+          changes: [{ path: '/tmp/other.txt', kind: { type: 'update' }, diff: '-old\n+other' }] } });
+      }, 100);
+    }, 50);
+    return;
+  }
   if (behavior.startsWith('user-input')) {
     pendingUserInput = { threadId, turnId, requestId: behavior === 'user-input-string' ? 'native-question-1' : 9200 + turnAttempt };
     const questions = [
@@ -194,6 +229,10 @@ function completeTurn(request) {
       setTimeout(() => { notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } }); pendingUserInput = undefined; }, 200);
     }
     if (behavior === 'user-input-exit') setTimeout(() => process.exit(1), 200);
+    if (behavior === 'user-input-resolved') {
+      const { requestId } = pendingUserInput;
+      setTimeout(() => notify('serverRequest/resolved', { threadId, requestId }), 200);
+    }
     return;
   }
   if (behavior.startsWith('async-user-input') && turnAttempt === 1) {
@@ -206,7 +245,14 @@ function completeTurn(request) {
         { title: 'Which environment?', options: ['PPE (Recommended)', 'Production'] },
         { title: 'Which voice?', options: null },
       ] };
+    if (behavior === 'async-user-input-plain' || behavior === 'async-user-input-plain-null') {
+      item.id = 'call_async_notice';
+      item.text = 'Complete sign-in in your private terminal.';
+      if (behavior === 'async-user-input-plain-null') item.questions = null;
+      else delete item.questions;
+    }
     if (behavior === 'async-user-input-malformed') item.questions[0].options = [];
+    if (behavior === 'async-user-input-duplicate') item.phase = 'commentary';
     if (behavior === 'async-user-input-selected') item.questions[1].options = ['Elia', 'Other'];
     const notificationThread = behavior === 'async-user-input-foreign' ? 'foreign-thread' : threadId;
     if (behavior === 'async-user-input-corrected') notify('item/completed', { threadId, turnId,
@@ -219,7 +265,9 @@ function completeTurn(request) {
     if (behavior !== 'async-user-input-no-start') notify('item/started', { threadId: notificationThread, turnId, item });
     notify('item/agentMessage/delta', { threadId: notificationThread, turnId, itemId: item.id, delta: item.text });
     notify('item/completed', { threadId: notificationThread, turnId, item });
-    if (behavior === 'async-user-input-duplicate') notify('item/completed', { threadId, turnId, item });
+    if (behavior === 'async-user-input-duplicate' || behavior === 'async-user-input-plain') {
+      notify('item/completed', { threadId, turnId, item });
+    }
     if (behavior === 'async-user-input-limit') {
       for (let n = 1; n <= 32; n++) notify('item/completed', { threadId, turnId, item: { ...item, id: `call_limit_${n}` } });
     }
@@ -482,7 +530,7 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
 function handle(request) {
   if (logPath) appendFileSync(logPath, JSON.stringify(request) + '\n');
   if (request.result !== undefined || request.error !== undefined) {
-    if (behavior.startsWith('user-input') && pendingUserInput && request.id === pendingUserInput.requestId) {
+    if ((behavior.startsWith('user-input') || behavior.startsWith('permission-')) && pendingUserInput && request.id === pendingUserInput.requestId) {
       const { threadId, turnId } = pendingUserInput;
       pendingUserInput = undefined;
       notify('item/completed', { threadId, turnId, item: {
@@ -492,8 +540,49 @@ function handle(request) {
     }
     return;
   }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-interrupt-timeout') return;
+  if (request.method === 'turn/interrupt' && behavior === 'permission-zero-interrupt-reject-duplicate') {
+    const pending = pendingUserInput;
+    if (pending) write({ id: pending.requestId, method: 'item/commandExecution/requestApproval',
+      params: { threadId: pending.threadId, turnId: pending.turnId, itemId: 'tool-permission',
+        command: 'echo approved-once', cwd: process.cwd() } });
+    setTimeout(() => reject(request.id, -32000, 'interrupt rejected after duplicate approval'), 300);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'permission-interrupt-reject' || behavior === 'permission-interrupt-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original approval remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'permission-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9302, method: 'item/commandExecution/requestApproval',
+      params: { threadId, turnId, itemId: 'late-permission', command: 'echo late', cwd: process.cwd() } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && behavior === 'user-input-late-after-stop') {
+    const { threadId, turnId } = request.params;
+    pendingUserInput = undefined;
+    respond(request.id, {});
+    setTimeout(() => write({ id: 9202, method: 'item/tool/requestUserInput', params: { threadId, turnId,
+      itemId: 'late-question', isBlocking: true,
+      questions: [{ id: 'late', question: 'Late stopped-turn question',
+        options: [{ label: 'Staging' }, { label: 'Production' }] }] } }), 100);
+    return;
+  }
+  if (request.method === 'turn/interrupt' && (behavior === 'user-input-operator-reject' || behavior === 'user-input-operator-reject-race')) {
+    const rejectStop = () => reject(request.id, -32000, 'interrupt rejected; original question remains live');
+    if (behavior.endsWith('-race')) setTimeout(rejectStop, 200);
+    else rejectStop();
+    return;
+  }
   if (request.method === 'turn/interrupt' && behavior.startsWith('user-input')) {
     if (behavior === 'user-input-interrupt-error') { reject(request.id, -32000, 'interrupt failed'); return; }
+    // Acknowledge, but keep the turn open like an app-server still aborting its tools.
+    if (behavior === 'user-input-interrupt-held') { respond(request.id, {}); return; }
     const pending = pendingUserInput;
     pendingUserInput = undefined;
     respond(request.id, {});
@@ -518,6 +607,46 @@ function handle(request) {
   if (request.method === 'thread/start') {
     respond(request.id, { thread: { id: 'thread-fake' }, model: 'gpt-6-astra' });
     return;
+  }
+  if (behavior === 'side-question') {
+    const sideThreadId = 'thread-side';
+    const sideTurnId = 'turn-side';
+    if (request.method === 'config/read') {
+      respond(request.id, { config: { mcp_servers: { example: { enabled: true } } } });
+      return;
+    }
+    if (request.method === 'thread/fork') {
+      if (!activeTurn) { reject(request.id, -32602, 'The main turn should still be running'); return; }
+      respond(request.id, { thread: { id: sideThreadId, ephemeral: true, forkedFromId: 'thread-fake' },
+        sandbox: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never' });
+      return;
+    }
+    if (request.method === 'turn/start') {
+      if (request.params.threadId === sideThreadId) {
+        const completeItem = (turnId, phase, text) => notify('item/completed', { threadId: sideThreadId, turnId,
+          item: { type: 'agentMessage', id: text, phase, text } });
+        write({ id: 9455, method: 'item/tool/call',
+          params: { threadId: sideThreadId, turnId: sideTurnId, tool: 'forbidden-side-tool' } });
+        completeItem(sideTurnId, 'final_answer', 'Side answer using inherited context');
+        completeItem('foreign-turn', 'final_answer', 'Other turn');
+        completeItem(sideTurnId, 'commentary', 'Side commentary');
+        notify('turn/completed', { threadId: sideThreadId, turn: { id: sideTurnId, status: 'completed' } });
+        // A fast server can deliver both completion notifications before the ACK.
+        setTimeout(() => respond(request.id, { turn: { id: sideTurnId } }), 75);
+      } else {
+        activeTurn = { threadId: request.params.threadId, turnId: 'turn-main' };
+        respond(request.id, { turn: { id: activeTurn.turnId } });
+        notify('turn/started', { threadId: activeTurn.threadId, turn: { id: activeTurn.turnId } });
+      }
+      return;
+    }
+    if (request.method === 'thread/unsubscribe' && request.params.threadId === sideThreadId) {
+      respond(request.id, { status: 'unsubscribed' });
+      const main = activeTurn;
+      activeTurn = undefined;
+      setTimeout(() => emitTurnCompletion(main.threadId, main.turnId), 250);
+      return;
+    }
   }
   if (request.method === 'model/list') {
     if (behavior === 'effort-paginated' && !request.params.cursor) {
@@ -610,8 +739,19 @@ function handle(request) {
   }
   if (request.method === 'thread/name/set') {
     if (behavior === 'hang-name') return;
+    const fault = ++nameWriteAttempt === 1 ? firstNameWriteFault : undefined;
+    if (fault === 'reject') {
+      reject(request.id, -32000, 'temporary write failure');
+      return;
+    }
+    if (fault === 'false-ack') {
+      respond(request.id, {});
+      return;
+    }
     currentThreadName = request.params.name;
     nameSetSeen = true;
+    if (persistedNamePath) writeFileSync(persistedNamePath, currentThreadName);
+    if (fault === 'lose-ack') return;
     if (nameSetDelayMs > 0) setTimeout(() => respond(request.id, {}), nameSetDelayMs);
     else respond(request.id, {});
     return;
@@ -1014,7 +1154,7 @@ function handle(request) {
     }
     return;
   }
-  if (behavior === 'steer-started-first') {
+  if (behavior === 'steer-started-first' && (!process.env.FAKE_CODEX_STEER_FIRST_TURN_ONLY || turnAttempt === 1)) {
     // B1 (exact-started-before-response): emit turn/started carrying the exact
     // root clientId in full items BEFORE responding to turn/start. This proves
     // the canonical native id via exact match while the start response is still
@@ -1039,7 +1179,16 @@ function handle(request) {
     });
     // Small delay before the response so the runner observes turn/started (and
     // can steer) strictly before the start response returns.
-    setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    if (startReleasePath) {
+      const release = setInterval(() => {
+        if (!existsSync(startReleasePath)) return;
+        clearInterval(release);
+        respond(request.id, { turn: { id: turnId } });
+      }, 10);
+      release.unref();
+    } else {
+      setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    }
     return;
   }
   if (behavior === 'completion-before-response-mismatch') {

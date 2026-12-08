@@ -18,7 +18,7 @@ vi.mock('../src/platform/secure-host-file.js', () => ({
 import { createHostTerminalManager, hostLoginEnv, resolveLoginShell, type HostTerminalManager } from '../src/dashboard/host-terminal.js';
 import { HOST_TERMINAL_HIGH_WATER } from '../src/dashboard/host-terminal-protocol.js';
 import { classifyManagementUpgrade, managementUpgradeOrigin } from '../src/dashboard/control-csrf.js';
-import { readPlatformBinding } from '../src/platform/binding.js';
+import { PLATFORM_BINDING_PATH, readPlatformBinding } from '../src/platform/binding.js';
 import { resolveDashboardIdentity } from '../src/dashboard/request-identity.js';
 import { parseCookie } from '../src/dashboard/auth.js';
 
@@ -33,14 +33,21 @@ const COOKIE = `botmux_dashboard_token=${TOKEN}`;
 const SHELL = '/bin/sh';
 
 function bindPlatform(): void {
-  readSecureHostFileSync.mockReturnValue(JSON.stringify({
-    platformUrl: `https://${PLATFORM_HOST}`,
-    machineId: MACHINE_ID,
-    machineToken: 'tkn',
-  }));
+  // 本套件把整个 secure-host-file 模块打桩；绑定状态只在 platform.json 一个叶子上。
+  // 绑定代际墓碑（platform-binding-revision）与待删除记录（platform-pending-removals.json）
+  // 是后续新增的兄弟叶子，粗粒度 mock 若对所有路径返回平台 JSON，会让代际解析失败、
+  // readPlatformBindings 兜底为空，CSRF 候选 authority 丢掉 m- 子域而误拒正例。
+  readSecureHostFileSync.mockImplementation((filePath: unknown) =>
+    filePath === PLATFORM_BINDING_PATH
+      ? JSON.stringify({
+          platformUrl: `https://${PLATFORM_HOST}`,
+          machineId: MACHINE_ID,
+          machineToken: 'tkn',
+        })
+      : null);
 }
 function unbindPlatform(): void {
-  readSecureHostFileSync.mockReturnValue(null);
+  readSecureHostFileSync.mockImplementation(() => null);
 }
 
 type Harness = { server: Server; base: string; wsBase: string; mgr: HostTerminalManager };
@@ -646,5 +653,46 @@ describe.skipIf(!hasTmux)('host-terminal tmux attach', () => {
     await waitForClient('demo');
     await new Promise(r => setTimeout(r, 200));
     expect(tmux('show-environment', '-t', 'demo', 'SSH_AUTH_SOCK').trim()).toBe('SSH_AUTH_SOCK=/tmp/agent.sock');
+  });
+});
+
+describe('host-terminal JSON text frame mode', () => {
+  it('sends only text JSON frames when ?enc=json is negotiated and executes base64 input', async () => {
+    harness = await startHarness();
+    const id = await createShell(harness);
+    const ws = new WebSocket(`${wsUrl(harness, id)}?enc=json`, {
+      headers: { Cookie: COOKIE, Origin: harness.base },
+    });
+    let sawBinary = false;
+    let helloEncoding: string | undefined;
+    let decodedOutput = '';
+    const ready = new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('timeout waiting for json terminal echo')), 15_000);
+      ws.on('error', (err) => { clearTimeout(t); reject(err); });
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) sawBinary = true;
+        const msg = JSON.parse(String(raw)) as { t?: string; frameEncoding?: string; d?: string };
+        if (msg.t === 'hello') {
+          helloEncoding = msg.frameEncoding;
+          ws.send(JSON.stringify({ t: 'in', d: Buffer.from('echo JSON_TERM_E2E_OK\r').toString('base64') }));
+        } else if (msg.t === 'data' && typeof msg.d === 'string') {
+          const chunk = Buffer.from(msg.d, 'base64');
+          decodedOutput += chunk.toString('utf8');
+          ws.send(JSON.stringify({ t: 'ack', bytes: chunk.length }));
+          if (decodedOutput.includes('JSON_TERM_E2E_OK')) {
+            clearTimeout(t);
+            resolve();
+          }
+        }
+      });
+    });
+    try {
+      await ready;
+      expect(sawBinary).toBe(false);
+      expect(helloEncoding).toBe('json');
+      expect(decodedOutput).toContain('JSON_TERM_E2E_OK');
+    } finally {
+      ws.close();
+    }
   });
 });

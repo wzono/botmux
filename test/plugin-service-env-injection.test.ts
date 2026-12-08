@@ -9,6 +9,7 @@ import {
   startPluginServices,
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
+import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
 import {
   pluginCardActionTokenPath,
   pluginMaterializedPath,
@@ -16,6 +17,7 @@ import {
   pluginRegistryPath,
   pluginServiceStatePath,
   pluginWebhookTokenPath,
+  pluginRuntimeDir,
 } from '../src/core/plugins/paths.js';
 import { materializePlugin } from '../src/core/plugins/materializer.js';
 import { resolveBotmuxBin } from '../src/core/botmux-wrapper.js';
@@ -26,7 +28,12 @@ import {
 } from '../src/core/plugins/card-actions/auth.js';
 import { pluginServiceName } from '../src/core/plugins/supervisor-store.js';
 import * as supervisorClient from '../src/core/plugins/supervisor-client.js';
+import {
+  FLEET_LSTART_UTC_V1_PREFIX,
+  readFleetDurableProcessIdentity,
+} from '../src/utils/process-identity.js';
 import { fenceHomeRootedEnv } from './helpers/fence-home-env.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
 
 vi.mock('../src/core/plugins/supervisor-client.js', () => ({
   readPluginProcesses: vi.fn(),
@@ -164,6 +171,78 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
       expect(readFileSync(pluginMaterializedPath('env-webhook'), 'utf8')).not.toContain(secret);
       expect(readFileSync(pluginServiceStatePath('env-webhook'), 'utf8')).not.toContain(secret);
     }
+  });
+
+  it('binds envInheritance into the service config hash so a policy switch changes the fingerprint', async () => {
+    const src = join(home, 'src-policy-hash');
+    writePluginSource(src, { id: 'policy-hash', pm2Env: { CUSTOM_VAR: 'keep-me' } });
+    const { record } = installLocalPlugin(src);
+    const base = (await loadPluginServiceDefinition(record))!;
+    const withPolicy = (envInheritance: 'all' | 'system' | undefined) =>
+      resolvePluginServiceSpec(record, {
+        ...base,
+        pm2: { ...base.pm2, ...(envInheritance === undefined ? {} : { envInheritance }) },
+      });
+
+    const legacy = withPolicy(undefined);
+    const explicitAll = withPolicy('all');
+    const system = withPolicy('system');
+    const systemAgain = withPolicy('system');
+
+    // Undeclared and explicit 'all' normalize to the same legacy policy: the
+    // persisted spec omits the field and the config fingerprint is identical.
+    expect(legacy.external.envInheritance).toBeUndefined();
+    expect(explicitAll.external.envInheritance).toBeUndefined();
+    expect(legacy.external.configHash).toBe(explicitAll.external.configHash);
+    // Selecting 'system' carries the field and moves the fingerprint; repeated
+    // resolution is stable.
+    expect(system.external.envInheritance).toBe('system');
+    expect(system.external.configHash).not.toBe(legacy.external.configHash);
+    expect(systemAgain.external.configHash).toBe(system.external.configHash);
+  });
+
+  it('launches a Bun shebang with the dotenv boundary and rejects unverified direct runtimes only for system', async () => {
+    const src = join(home, 'src-shebang-spec');
+    writePluginSource(src, { id: 'shebang-spec' });
+    const { record } = installLocalPlugin(src);
+    const base = (await loadPluginServiceDefinition(record))!;
+    const script = join(pluginRuntimeDir(record.id), 'run');
+    writeFileSync(script, '#!/usr/bin/env bun\nsetInterval(() => {}, 1000);\n');
+    const definition = {
+      ...base,
+      pm2: { ...base.pm2, script: './run', envInheritance: 'system' as const },
+    };
+
+    const persisted = resolvePluginServiceSpec(record, definition);
+    expect(persisted.external.command).toBe(PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND);
+    expect(persisted.external.args).toEqual([]);
+    const spec = resolvePluginServiceRuntime(persisted);
+    expect(spec.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
+    expect(spec.external.args).toEqual(['--no-env-file', script]);
+
+    writeFileSync(script, '#!/usr/bin/env -S bun --\nsetInterval(() => {}, 1000);\n');
+    const separated = resolvePluginServiceRuntime(resolvePluginServiceSpec(record, definition));
+    expect(separated.external.command).toBe(isBunRuntime() ? process.execPath : 'bun');
+    expect(separated.external.args).toEqual(['--no-env-file', '--', script]);
+
+    writeFileSync(script, '#!/bin/sh\nexit 0\n');
+    const shell = resolvePluginServiceRuntime(resolvePluginServiceSpec(record, definition));
+    expect(shell.external.command).toBe(script);
+    expect(shell.external.args).toEqual([]);
+
+    writeFileSync(script, '#!/usr/bin/env FOO=bar bun\n');
+    expect(() => resolvePluginServiceSpec(record, definition)).toThrow('plugin_service_runtime_unknown:shebang-spec');
+
+    const missing = join(pluginRuntimeDir(record.id), 'missing');
+    const legacy = resolvePluginServiceSpec(record, {
+      ...base,
+      pm2: { ...base.pm2, script: './missing', envInheritance: 'all' as const },
+    });
+    expect(legacy.external.command).toBe(missing);
+    expect(() => resolvePluginServiceSpec(record, {
+      ...base,
+      pm2: { ...base.pm2, script: './missing', envInheritance: 'system' as const },
+    })).toThrow('plugin_service_runtime_unknown:shebang-spec');
   });
 
   it('rejects a webhooks-only plugin without a fixed top-level port (even if pm2.env.PORT is set)', async () => {
@@ -548,5 +627,25 @@ describe('plugin service host env injection, webhooks port/token, and liveness r
       isZombie: () => false,
       readProcessStart: () => 'boot-1',
     })).toEqual({ ok: false, status: 503, error: 'plugin_service_token_unavailable' });
+  });
+
+  it.runIf(process.platform !== 'win32')('uses the versioned fleet identity in the no-supervisor fallback by default', () => {
+    mkdirSync(join(home, '.botmux', 'plugins', 'versioned-fallback'), { recursive: true });
+    const token = getOrCreatePluginCardActionToken('versioned-fallback');
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    try {
+      const processStart = readFleetDurableProcessIdentity(process.pid);
+      expect(processStart?.startsWith(FLEET_LSTART_UTC_V1_PREFIX)).toBe(true);
+      const state = {
+        pluginId: 'versioned-fallback', updatedAt: new Date().toISOString(),
+        status: 'online' as const, pid: process.pid, processStart: processStart!, port: 44199,
+      };
+      expect(resolveRunningPluginServiceTarget('versioned-fallback', {
+        readServiceState: () => state,
+        hasSupervisorFiles: () => false,
+        readToken: () => token,
+        // Deliberately no readProcessStart override: production uses this default.
+      })).toEqual({ ok: true, host: '127.0.0.1', port: 44199, token, pid: process.pid, processStart });
+    } finally { platform.mockRestore(); }
   });
 });

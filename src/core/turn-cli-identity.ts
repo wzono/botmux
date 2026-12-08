@@ -1,3 +1,4 @@
+import { bytecloudExportBlocked, registerBytedcliSessionPolicyReader } from './bytedcli-strict-session.js';
 /**
  * Per-turn publication of the acting CLI identity.
  *
@@ -18,6 +19,7 @@ import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { beginBytedcliLogin, mintBytedcliJwts, type BytedcliJwts } from '../services/bytedcli-auth.js';
 import { resolveLarkCliHomeForTurn, beginLarkCliLogin } from '../services/lark-cli-auth.js';
 import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
+import { personOf } from '../services/person-directory.js';
 import type { BotConfig } from '../bot-registry.js';
 import { isLarkToolBound } from './lark-tool-binding.js';
 import { rememberLarkToolDelegation, getLarkToolDelegation } from './lark-tool-delegation.js';
@@ -49,10 +51,11 @@ import {
   type BytedCliIdentity,
   type CliIdentity,
 } from './cli-identity.js';
-import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId } from './workflow-event-turn.js';
+import { allowsPersonalIdentityForTurn, isUnattendedIdentityTurnId, isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { trackBytedcliIdentityRenewal } from './bytedcli-identity-renewal.js';
+import { writeProvenPlatformLarkIdentity } from './platform-lark-identity-renewal.js';
 import { GRANT_WAIT_CAP_MS } from '../platform/credential-grant-budget.js';
-import { BYTEDCLI_OVERSEAS_REGIONS, type BytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
+import { BYTEDCLI_OVERSEAS_REGIONS, type BytedcliGrantRegion, type BytedcliIdentityRegion, type BytedcliOverseasRegion } from '../platform/bytedcli-grant-regions.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 
 /** What was published for one tool this turn — drives the user-visible notice. */
@@ -120,6 +123,7 @@ export function publishDelegationRefusal(args: {
 }
 
 export interface PublishTurnIdentityArgs {
+  currentPolicy?: () => TriggerUserAuthConfig | undefined;
   botConfig: BotConfig;
   sessionDataDir: string;
   sessionId: string;
@@ -212,6 +216,17 @@ export function trackTurnIdentityPublication<T>(sessionDataDir: string, sessionI
 export function publishTurnCliIdentity(
   args: PublishTurnIdentityArgs,
 ): Promise<ToolIdentityOutcome[]> {
+  // Capture revocation authority before the first provider wait. All initial
+  // publications and the renewal/retry closures retain this same fence.
+  const keys = new Set([args.senderOpenId, args.delegatedIdentity?.credentialOpenId,
+    args.delegatedIdentity?.targetOpenId, args.delegatedIdentity?.unionId].filter((key): key is string => !!key));
+  for (const key of [...keys]) { const person = personOf(key); if (person) keys.add(person.unionId); }
+  const epochs = [...keys].map(key => [key, readCliAuthEpoch(key)] as const);
+  const originalValidation = args.validateBeforeWrite;
+  args = { ...args, validateBeforeWrite: () => publicationValid(originalValidation)
+    && epochs.every(([key, epoch]) => readCliAuthEpoch(key) === epoch) };
+  registerBytedcliSessionPolicyReader(args.sessionDataDir, args.sessionId,
+    args.currentPolicy ?? (() => args.botConfig.triggerUserAuth));
   return trackTurnIdentityPublication(args.sessionDataDir, args.sessionId, publishTurnCliIdentityNow(args));
 }
 
@@ -266,6 +281,7 @@ async function publishToolIdentity(
   if (tool === 'lark-cli' && isLarkToolBound(botConfig, sessionDataDir, sessionId)) {
     return { tool, state: 'off' }; // the new session entry resolves this itself
   }
+  if (tool === 'bytedcli' && bytecloudExportBlocked(sessionDataDir, sessionId, botConfig.triggerUserAuth)) return { tool, state: 'off' };
   const policy = policyFromConfig(botConfig.triggerUserAuth);
   const delegated = args.delegatedIdentity;
   const principal = delegated ? { openId: delegated.credentialOpenId } : senderOpenId ? { openId: senderOpenId } : null;
@@ -275,6 +291,15 @@ async function publishToolIdentity(
       return tool === 'bytedcli' && policy.capabilities.has('meego')
         ? await publishMeegoOnly(args, principal, policy)
         : { tool, state: 'off' };
+    }
+    if (tool === 'bytedcli' && turnId && isWebhookCredentialTurn(turnId)) {
+      if (storageModel === 'single') {
+        writeSessionIdentity(sessionDataDir, sessionId, {
+          tool, mode: 'denied', turnId, openId: principal?.openId,
+          message: 'botmux: 使用 Webhook JWT 需要支持按轮凭据隔离的会话。',
+        }, storageModel);
+      }
+      return { tool, state: 'off' };
     }
     if (delegated) return await publishDelegated(tool, args, delegated, policy);
     if (!principal) {
@@ -373,7 +398,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
       // Legacy bot-app OAuth is application-bound: only a target-app token is
       // valid here. A source-app OAuth token is never presented as a target one.
       const token = await resolveUserToken(args.botConfig.larkAppId, args.botConfig.larkAppSecret,
-        normalizeBrand(args.botConfig.brand), user.targetOpenId);
+        normalizeBrand(args.botConfig.brand), user.targetOpenId, undefined, args.botConfig.openApiBaseUrl);
       if (token) identity = { tool, appId: args.botConfig.larkAppId, userAccessToken: token };
     }
   }
@@ -392,7 +417,7 @@ async function publishDelegated(tool: TriggerUserAuthTool, args: PublishTurnIden
     ...identity,
     ...(args.turnId ? { turnId: args.turnId } : {}),
     ...(user.targetOpenId ? { openId: user.targetOpenId } : {}),
-  }, policy);
+  }, policy, args.botConfig);
   if (!publicationValid(args.validateBeforeWrite)) return { tool, state: 'off' };
   writeSessionIdentity(args.sessionDataDir, args.sessionId, stamped, args.storageModel);
   if (localMint && args.turnId && args.storageModel === 'proven' && stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -427,7 +452,7 @@ async function publishMeegoOnly(
   if (!publicationValid(args.validateBeforeWrite)) return { tool: 'bytedcli', state: 'off' };
   writeSessionIdentity(sessionDataDir, sessionId, withMeegoStore({
     tool: 'bytedcli', cloudJwt: '', meegoOnly: true, ...(turnId ? { turnId } : {}), openId,
-  }, policy), storageModel);
+  }, policy, args.botConfig), storageModel);
   return { tool: 'bytedcli', state: 'user' };
 }
 
@@ -447,9 +472,9 @@ async function publishOne(
   const withheld = async () =>
     withholdIdentity(tool, botConfig, sessionDataDir, sessionId, senderOpenId, locale, turnId, storageModel, privateChat);
 
-  const publish = (identity: CliIdentity, localMint = false, platformGrant?: PlatformGrantAuthority): ToolIdentityOutcome => {
+  const publish = (identity: CliIdentity, localMint = false, platformGrant?: ProvenPlatformGrant): ToolIdentityOutcome => {
     if (!publicationValid(validateBeforeWrite)) return { tool, state: 'off' };
-    const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy);
+    const stamped = withMeegoStore({ ...identity, ...(turnId ? { turnId } : {}), openId: senderOpenId }, policy, botConfig);
     if (platformGrant && turnId && storageModel === 'proven') {
       writeProvenPlatformIdentity({
         sessionDataDir, sessionId, botConfig, turnId, senderOpenId, validateBeforeWrite,
@@ -539,15 +564,30 @@ interface RegionalGrantAttempt {
 }
 
 type PlatformGrantAuthority = Pick<Extract<PlatformIdentityResolution, { state: 'granted' }>, 'unionId' | 'bindingKey'>;
+type ProvenPlatformGrant = PlatformGrantAuthority & { expiresAt: number };
 
-type DefaultGrantFailure = 'unavailable' | 'not_authorized' | 'consent_missing' | 'denied';
+type PlatformBytedcliCredential = BytedcliIdentityRegion | 'codebase';
+const PLATFORM_BYTEDCLI_CREDENTIALS = ['default', 'codebase', 'cn', ...BYTEDCLI_OVERSEAS_REGIONS] as const;
+type PlatformGrantFailure = 'unavailable' | 'not_authorized' | 'consent_missing' | 'denied'
+  | 'regional_authorization_required' | 'codebase_authorization_required';
+
+interface PlatformGrantRenewal {
+  retryAfter: number;
+  inFlight?: Promise<void>;
+  inFlightForced?: boolean;
+  failure?: PlatformGrantFailure;
+}
 
 interface PlatformBytedcliPublication extends PlatformGrantContext, PlatformGrantAuthority {
   identity: BytedCliIdentity;
   snapshot: ProvenIdentitySnapshot;
   authEpoch: number;
+  /** The platform's deadline for each credential. Renewing one slot must not
+   *  extend any other slot merely because their responses shared a grant. */
+  grantExpiries: Map<PlatformBytedcliCredential, number>;
   attempts: Map<BytedcliOverseasRegion, RegionalGrantAttempt>;
-  renewal: { retryAfter: number; inFlight?: Promise<void>; inFlightForced?: boolean; failure?: DefaultGrantFailure };
+  renewals: Map<PlatformBytedcliCredential, PlatformGrantRenewal>;
+  baseGrantInFlight?: Promise<PlatformIdentityResolution>;
 }
 
 // Once a publication is superseded, revoked or collected, its retry state
@@ -559,9 +599,13 @@ const REGIONAL_GRANT_MAX_ATTEMPTS = 2;
 function writeProvenPlatformIdentity(
   context: PlatformGrantContext,
   identity: CliIdentity,
-  grant: PlatformGrantAuthority,
+  grant: ProvenPlatformGrant,
 ): void {
   const { sessionDataDir, sessionId, turnId, senderOpenId } = context;
+  if (identity.tool === 'lark-cli' && !('mode' in identity) && !isUnattendedIdentityTurnId(turnId)) {
+    writeProvenPlatformLarkIdentity(context, identity, grant);
+    return;
+  }
   if (identity.tool !== 'bytedcli' || 'mode' in identity
     || isUnattendedIdentityTurnId(turnId)) {
     writeSessionIdentity(sessionDataDir, sessionId, identity, 'proven');
@@ -576,7 +620,9 @@ function writeProvenPlatformIdentity(
   const snapshot = recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli')!;
   platformBytedcliPublications.set(snapshot, {
     ...context, snapshot, identity: shaped, unionId: grant.unionId, bindingKey: grant.bindingKey,
-    authEpoch: readCliAuthEpoch(senderOpenId), attempts: new Map(), renewal: { retryAfter: 0 },
+    authEpoch: readCliAuthEpoch(senderOpenId),
+    grantExpiries: new Map(PLATFORM_BYTEDCLI_CREDENTIALS.map(credential => [credential, grant.expiresAt] as const)),
+    attempts: new Map(), renewals: new Map(),
   });
 }
 
@@ -590,12 +636,13 @@ interface RefreshPlatformGrantArgs {
   waitMs: number;
 }
 
-function publishedPlatformBytedcli({ sessionDataDir, sessionId, turnId }: RefreshPlatformGrantArgs) {
+function publishedPlatformBytedcli({ sessionDataDir, sessionId, turnId }: Pick<RefreshPlatformGrantArgs, 'sessionDataDir' | 'sessionId' | 'turnId'>) {
   const snapshot = recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli');
   return snapshot && platformBytedcliPublications.get(snapshot);
 }
 
 function platformPublicationStillAllowed(entry: PlatformBytedcliPublication, args: RefreshPlatformGrantArgs): boolean {
+  if (bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, args.currentPolicy())) return false;
   const { sessionDataDir, sessionId, turnId } = entry;
   if (recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli') !== entry.snapshot
     || readCliAuthEpoch(entry.senderOpenId) !== entry.authEpoch
@@ -608,13 +655,18 @@ function platformPublicationStillAllowed(entry: PlatformBytedcliPublication, arg
     && allowsPersonalIdentityForTurn(turnId, policy);
 }
 
-function replacePlatformBytedcliPublication(entry: PlatformBytedcliPublication, identity: BytedCliIdentity): void {
+function replacePlatformBytedcliPublication(
+  entry: PlatformBytedcliPublication,
+  identity: BytedCliIdentity,
+  renewed?: { credential: PlatformBytedcliCredential; expiresAt: number },
+): void {
   const { sessionDataDir, sessionId, turnId } = entry;
   writeSessionIdentity(sessionDataDir, sessionId, identity, 'proven');
   const replacement = recallProvenIdentitySnapshot(sessionDataDir, sessionId, turnId, 'bytedcli')!;
   platformBytedcliPublications.delete(entry.snapshot);
   entry.snapshot = replacement;
   entry.identity = identity;
+  if (renewed) entry.grantExpiries.set(renewed.credential, renewed.expiresAt);
   platformBytedcliPublications.set(replacement, entry);
 }
 
@@ -625,75 +677,140 @@ async function waitForPlatformGrant(attempt: Promise<void> | undefined, waitMs: 
   clearTimeout(timer);
 }
 
-function bytecloudJwtExpiry(jwt: string): number | undefined {
+function jwtExpiry(jwt: string | undefined): number | undefined {
+  if (!jwt) return undefined;
   const exp = jwtClaims(jwt)?.exp;
   return typeof exp === 'number' && Number.isFinite(exp * 1_000) ? exp * 1_000 : undefined;
 }
 
-/** Re-ask the original platform for an expired default ByteCloud credential.
- * Only a live, later-expiring JWT can replace it. Keep regional, Codebase and
- * Meego fields from the latest publication, including any concurrent regional fill. */
-export async function refreshExpiredPlatformBytedcliDefault(
-  args: RefreshPlatformGrantArgs & { region?: 'default' | 'cn'; force?: boolean },
-): Promise<'untracked' | 'ready' | 'superseded' | DefaultGrantFailure> {
+function platformBytedcliJwt(identity: BytedCliIdentity, credential: PlatformBytedcliCredential): string | undefined {
+  return credential === 'default' ? identity.cloudJwt
+    : credential === 'codebase' ? identity.codeJwt : identity.regionalCloudJwts?.[credential];
+}
+
+/** A credential is bounded by both its own JWT and the grant that delivered it.
+ *  An absent optional credential has nothing to expire; a present JWT without
+ *  `exp` remains bounded by the grant instead of becoming valid forever. */
+function platformBytedcliCredentialExpiry(
+  entry: PlatformBytedcliPublication, credential: PlatformBytedcliCredential,
+): number | undefined {
+  const jwt = platformBytedcliJwt(entry.identity, credential);
+  if (!jwt) return undefined;
+  return Math.min(jwtExpiry(jwt) ?? Number.POSITIVE_INFINITY, entry.grantExpiries.get(credential) ?? 0);
+}
+
+/** Bits receives both credentials, so one can expire while the other renews. */
+export function hasExpiredPlatformBitscliCredential(args: Pick<RefreshPlatformGrantArgs, 'sessionDataDir' | 'sessionId' | 'turnId'>): boolean {
+  const entry = publishedPlatformBytedcli(args);
+  if (!entry) return false;
+  const now = Date.now();
+  return (['default', 'codebase'] as const).some(credential => {
+    const expiresAt = platformBytedcliCredentialExpiry(entry, credential);
+    return expiresAt !== undefined && expiresAt <= now;
+  });
+}
+
+function requestBytedcliRenewalGrant(entry: PlatformBytedcliPublication, region: BytedcliGrantRegion | undefined, force: boolean) {
+  const request = () => resolvePlatformIdentity({
+    botConfig: entry.botConfig, tool: 'bytedcli', unionId: entry.unionId,
+    sessionId: entry.sessionId, turnId: entry.turnId, cloudJwtRegions: region ? [region] : [],
+  });
+  // The default and Codebase JWTs come from the same grant. An explicit
+  // post-authorization re-ask must be allowed to bypass an older ordinary one.
+  if (region || force) return request();
+  if (!entry.baseGrantInFlight) {
+    entry.baseGrantInFlight = request().finally(() => { entry.baseGrantInFlight = undefined; });
+  }
+  return entry.baseGrantInFlight;
+}
+
+/** Renew the credential this invocation uses, preserving concurrent writes
+ * to other credentials in the same turn. CN can share the default ticket. */
+export async function refreshExpiredPlatformBytedcli(
+  args: RefreshPlatformGrantArgs & { credential?: PlatformBytedcliCredential; force?: boolean },
+): Promise<'untracked' | 'ready' | 'superseded' | PlatformGrantFailure> {
   const entry = publishedPlatformBytedcli(args);
   if (!entry) return 'untracked';
+  let credential = args.credential ?? 'default';
+  if (credential !== 'default' && credential !== 'codebase' && !entry.identity.regionalCloudJwts?.[credential]) {
+    if (credential !== 'cn' || jwtClaims(entry.identity.cloudJwt)?.region !== 'cn') return 'untracked';
+    credential = 'default';
+  }
   const stillAllowed = () => args.speakerOpenId === entry.senderOpenId && platformPublicationStillAllowed(entry, args);
   if (!publicationValid(stillAllowed)) return 'superseded';
-  const originalRegion = jwtClaims(entry.identity.cloudJwt)?.region;
-  // CN can use the default JWT only when there is no dedicated CN ticket.
-  if (args.region === 'cn' && (entry.identity.regionalCloudJwts?.cn || originalRegion !== 'cn')) return 'untracked';
-  const expiresAt = bytecloudJwtExpiry(entry.identity.cloudJwt);
+  const jwt = platformBytedcliJwt(entry.identity, credential);
+  const expiresAt = platformBytedcliCredentialExpiry(entry, credential);
   if (expiresAt === undefined || expiresAt > Date.now()) return 'ready';
 
-  const attempt = entry.renewal;
+  const originalRegion = jwt ? jwtClaims(jwt)?.region : undefined;
+  let attempt = entry.renewals.get(credential);
+  if (!attempt) {
+    attempt = { retryAfter: 0 };
+    entry.renewals.set(credential, attempt);
+  }
+  const active = attempt;
+  const regional = credential === 'default' || credential === 'codebase' ? undefined : credential;
   const waitDeadline = Date.now() + args.waitMs;
   let startedAttempt = false;
   while (true) {
     const waitMs = waitDeadline - Date.now();
-    if (!attempt.inFlight && waitMs > 0 && ((args.force && !startedAttempt) || Date.now() >= attempt.retryAfter)) {
+    if (!active.inFlight && waitMs > 0 && ((args.force && !startedAttempt) || Date.now() >= active.retryAfter)) {
       startedAttempt = true;
-      attempt.failure = undefined;
-      attempt.inFlightForced = args.force === true;
-      attempt.inFlight = (async () => {
-        const grant = await resolvePlatformIdentity({
-          botConfig: entry.botConfig, tool: 'bytedcli', unionId: entry.unionId,
-          sessionId: entry.sessionId, turnId: entry.turnId, cloudJwtRegions: [],
-        });
+      active.failure = undefined;
+      active.inFlightForced = args.force === true;
+      active.inFlight = (async () => {
+        const grant = await requestBytedcliRenewalGrant(entry, regional, args.force === true);
         if (!stillAllowed()) return;
+        if (grant.state === 'not_authorized') {
+          // The existing interactive auth check only verifies the default JWT.
+          // A valid default must not turn a different credential's denial into ready.
+          active.failure = regional ? 'regional_authorization_required'
+            : credential === 'codebase' ? 'codebase_authorization_required'
+              : grant.consent ? 'consent_missing' : 'not_authorized';
+          return;
+        }
         if (grant.state !== 'granted') {
-          attempt.failure = grant.state === 'not_authorized'
-            ? grant.consent ? 'consent_missing' : 'not_authorized'
-            : grant.state === 'denied' ? grant.state : 'unavailable';
+          active.failure = grant.state === 'denied' ? grant.state : 'unavailable';
           return;
         }
         if (grant.bindingKey !== entry.bindingKey || grant.identity.tool !== 'bytedcli') return;
-        const nextJwt = grant.identity.cloudJwt;
-        if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(nextJwt)
+        const nextJwt = platformBytedcliJwt(grant.identity, credential);
+        const regionState = regional && grant.identity.regionalCloudJwtStates?.[regional];
+        if (!nextJwt && (regionState === 'not_authorized' || regionState === 'reauth_required')) {
+          active.failure = 'regional_authorization_required';
+          return;
+        }
+        if (!nextJwt || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(nextJwt)
           || (typeof originalRegion === 'string' && jwtClaims(nextJwt)?.region !== originalRegion)) return;
-        const nextExpiry = bytecloudJwtExpiry(nextJwt);
+        const nextExpiry = Math.min(jwtExpiry(nextJwt) ?? Number.POSITIVE_INFINITY, grant.expiresAt);
         const now = Date.now();
-        if (nextExpiry === undefined || nextExpiry <= Math.max(now, expiresAt) || grant.expiresAt <= now) return;
-        replacePlatformBytedcliPublication(entry, { ...entry.identity, cloudJwt: nextJwt });
+        if (nextExpiry <= Math.max(now, expiresAt)) return;
+        const identity = entry.identity;
+        replacePlatformBytedcliPublication(entry, regional ? {
+          ...identity,
+          regionalCloudJwts: { ...identity.regionalCloudJwts, [regional]: nextJwt },
+          regionalCloudJwtStates: { ...identity.regionalCloudJwtStates, [regional]: 'minted' },
+        } : credential === 'codebase' ? { ...identity, codeJwt: nextJwt } : { ...identity, cloudJwt: nextJwt },
+        { credential, expiresAt: grant.expiresAt });
       })().catch(() => {
-        logger.warn('[trigger-user-auth] could not renew the turn\'s default ByteCloud JWT');
+        logger.warn(`[trigger-user-auth] could not renew the turn's ${credential} JWT`);
       }).finally(() => {
-        attempt.retryAfter = Date.now() + PLATFORM_GRANT_RETRY_INTERVAL_MS;
-        attempt.inFlight = undefined;
+        active.retryAfter = Date.now() + PLATFORM_GRANT_RETRY_INTERVAL_MS;
+        active.inFlight = undefined;
       });
     }
-    const joinedAttempt = attempt.inFlight;
-    const joinedForced = joinedAttempt ? attempt.inFlightForced : false;
+    const joinedAttempt = active.inFlight;
+    const joinedForced = joinedAttempt ? active.inFlightForced : false;
     await waitForPlatformGrant(joinedAttempt, waitMs);
     if (!publicationValid(stillAllowed)) return 'superseded';
-    const updatedExpiry = bytecloudJwtExpiry(entry.identity.cloudJwt);
+    const updatedExpiry = platformBytedcliCredentialExpiry(entry, credential);
     if (updatedExpiry !== undefined && updatedExpiry > Date.now()) return 'ready';
     // A ready-authorized caller that joined an older ordinary attempt gets one
     // forced attempt of its own after that stale refusal. Callers that joined
     // an already-forced attempt share its result instead of forcing in series.
     if (args.force && !startedAttempt && joinedAttempt && !joinedForced
-      && !attempt.inFlight && waitDeadline - Date.now() > 0) continue;
-    return attempt.failure ?? 'unavailable';
+      && !active.inFlight && waitDeadline - Date.now() > 0) continue;
+    return active.failure ?? 'unavailable';
   }
 }
 
@@ -716,7 +833,10 @@ export async function retryMissingRegionalGrant(args: RefreshPlatformGrantArgs &
     entry.attempts.set(region, attempt);
   }
   const active = attempt;
-  const commit = (identity: BytedCliIdentity) => replacePlatformBytedcliPublication(entry, identity);
+  const commit = (
+    identity: BytedCliIdentity,
+    renewed?: { credential: PlatformBytedcliCredential; expiresAt: number },
+  ) => replacePlatformBytedcliPublication(entry, identity, renewed);
   const commitExhausted = () => {
     if (active.count < REGIONAL_GRANT_MAX_ATTEMPTS || entry.identity.regionalCloudJwts?.[region]) return;
     const state = entry.identity.regionalCloudJwtStates?.[region];
@@ -759,7 +879,7 @@ export async function retryMissingRegionalGrant(args: RefreshPlatformGrantArgs &
         ...(jwt ? { regionalCloudJwts: { ...entry.identity.regionalCloudJwts, [region]: jwt } } : {}),
         regionalCloudJwtStates: { ...entry.identity.regionalCloudJwtStates, [region]: nextState },
       };
-      commit(merged);
+      commit(merged, jwt ? { credential: region, expiresAt: grant.expiresAt } : undefined);
     })().catch(() => {
       logger.warn(`[trigger-user-auth] bytedcli regional grant retry failed for partition ${region}`);
     }).finally(() => {
@@ -773,9 +893,9 @@ export async function retryMissingRegionalGrant(args: RefreshPlatformGrantArgs &
 
 /** Gives a bytedcli identity the person's Meego store, only while Meego is a
  *  switched-on capability: with it off no store is created for the bot. */
-function withMeegoStore<T extends CliIdentity>(identity: T, policy: IdentityPolicy): T {
+function withMeegoStore<T extends CliIdentity>(identity: T, policy: IdentityPolicy, botConfig: BotConfig): T {
   return identity.tool === 'bytedcli' && !('mode' in identity) && policy.capabilities.has('meego')
-    ? { ...identity, ...meegoStoreShape(identity.openId) }
+    ? { ...identity, ...meegoStoreShape(identity.openId, botConfig.larkAppId) }
     : identity;
 }
 
@@ -1005,6 +1125,7 @@ function policyStillWants(
   } else {
     policy = (fallbackConfig ?? entry.botConfig).triggerUserAuth;
   }
+  if (entry.tool === 'bytedcli' && bytecloudExportBlocked(entry.sessionDataDir, entry.sessionId, policy)) return undefined;
   const current = policyFromConfig(policy);
   const capability = capabilityOfTool(entry.tool);
   if (!current.capabilities.has(capability)) return undefined;
@@ -1045,7 +1166,7 @@ async function runLocalTransientRetry(
     if (identity) {
       const stamped = withMeegoStore(
         { ...identity, turnId: entry.turnId, openId: entry.senderOpenId },
-        wanted,
+        wanted, entry.botConfig,
       );
       writeSessionIdentity(entry.sessionDataDir, entry.sessionId, stamped, 'proven');
       if (stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -1115,7 +1236,7 @@ async function runTransientRetry(
       }
       writeProvenPlatformIdentity(entry, withMeegoStore(
         { ...platform.identity, turnId: entry.turnId, openId: entry.senderOpenId },
-        wanted), platform);
+        wanted, entry.botConfig), platform);
       drop();
       logger.info(`[trigger-user-auth] platform ${entry.tool} grant recovered for session ${entry.sessionId} on retry`);
       return;
@@ -1175,6 +1296,7 @@ export async function adoptLocalBytedcliAuthorization(args: {
   if (isUnattendedIdentityTurnId(turnId) || getLarkToolDelegation(sessionDataDir, sessionId, turnId)) {
     return 'none';
   }
+  if (bytecloudExportBlocked(sessionDataDir, sessionId, currentPolicy?.() ?? botConfig.triggerUserAuth)) return 'none';
   const initialPolicy = localBytedcliPolicy(currentPolicy, botConfig);
   // With no live reader this is simply a caller whose static policy is not
   // locally adoptable. A live reader, however, means the request's config was
@@ -1197,6 +1319,7 @@ export async function adoptLocalBytedcliAuthorization(args: {
     return 'unavailable';
   }
   const after = recallProvenIdentityContent(sessionDataDir, sessionId, turnId, 'bytedcli');
+  if (bytecloudExportBlocked(sessionDataDir, sessionId, currentPolicy?.() ?? botConfig.triggerUserAuth)) return 'superseded';
   const livePolicy = localBytedcliPolicy(currentPolicy, botConfig);
   if (!livePolicy || getLarkToolDelegation(sessionDataDir, sessionId, turnId)) return 'superseded';
   if (readCliAuthEpoch(senderOpenId) !== epochBefore) return 'superseded';
@@ -1209,7 +1332,7 @@ export async function adoptLocalBytedcliAuthorization(args: {
     return 'superseded';
   }
   if (!identity) return 'none';
-  const stamped = withMeegoStore({ ...identity, turnId, openId: senderOpenId }, livePolicy);
+  const stamped = withMeegoStore({ ...identity, turnId, openId: senderOpenId }, livePolicy, botConfig);
   writeSessionIdentity(sessionDataDir, sessionId, stamped, 'proven');
   transientRefusals.delete(transientKey(sessionDataDir, sessionId, turnId, 'bytedcli'));
   if (stamped.tool === 'bytedcli' && !('mode' in stamped)) {
@@ -1471,6 +1594,8 @@ async function resolveIdentityFor(
       botConfig.larkAppSecret,
       normalizeBrand(botConfig.brand),
       senderOpenId,
+      undefined,
+      botConfig.openApiBaseUrl,
     );
     if (!token) return null;
     // The app id travels with the token: lark-cli refuses a token without it

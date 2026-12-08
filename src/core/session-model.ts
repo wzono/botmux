@@ -1,6 +1,7 @@
-import { modelPinView, cliMatchesBot, type ModelPin } from './model-pin.js';
+import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
+import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { isGroupModelCliId, groupModelSettings, type GroupDefaultModels, type GroupModelSettings } from './group-default-models.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { supportsCodexModelSelection } from '../services/codex-model-selection.js';
@@ -16,9 +17,11 @@ import type { QuotaFallbackSessionState } from '../services/quota-fallback-chain
 export type LaunchModelSession = {
   session: {
     cliId?: CliId;
+    cliLaunchSnapshot?: import('../types.js').SessionCliLaunchSnapshotV1;
     model?: string;
     codexModelSelection?: import('../services/codex-model-selection.js').CodexModelSelection;
     modelPin?: ModelPin;
+    qoderEffortIntent?: { effort: import('../services/qoder-model-catalog.js').QoderReasoningEffort; model?: string };
     cliSessionId?: string;
     traexAutoModelRuntime?: TraexAutoModelRuntimeState;
     quotaFallback?: QuotaFallbackSessionState;
@@ -103,8 +106,10 @@ export function resolveSessionLaunchModelChoice(
     // pin also drives the native CLI to that model, so once the native setting
     // catches up the override self-clears and the pin resumes governing.
     logicalModel = ds.session.codexModelSelection.override;
-  } else if (ds.session.modelPin && cliMatchesBot(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
+  } else if (ds.session.modelPin && modelPinMatchesCli(ds.session, botCfg) && !isPinSuspendedForAdopt(ds)) {
     logicalModel = ds.session.modelPin.model;
+  } else if (ds.session.cliLaunchSnapshot?.entryAgent) {
+    logicalModel = ds.session.cliLaunchSnapshot.model ?? undefined;
   } else {
     const groupModel = resolveSessionGroupSettings(ds, cliId).model;
     if (groupModel) {
@@ -152,10 +157,10 @@ export function resolveSessionLaunchModelChoice(
  *      (local Codex PTY/tmux only). Applying a BotMux pin also drives the
  *      native CLI to that model, at which point the override self-clears, so a
  *      pin resumes governing once the native setting catches up.
- *   5. an explicit `modelPin` — only while cliMatchesBot and the session is
+ *   5. an explicit `modelPin` — only while the selected CLI matches and the session is
  *      not a shared adopt. A pin is a user action, never a frozen copy of a bot
  *      default (#773), and can be cleared.
- *   6. the group default captured at topic creation, for the selected CLI.
+ *   6. the entry Agent's frozen model, or the group default for an ordinary topic.
  *      Later group edits never alter this snapshot.
  *   7. the live bot config, **only when the session's frozen `cliId` still
  *      matches the bot's** — a session pinned to another CLI (a bot that
@@ -183,6 +188,20 @@ export function resolveSessionLaunchModel(
   return resolveSessionLaunchModelChoice(ds, botCfg).model;
 }
 
+/** Latest explicit Qoder-only intent outranks legacy Codex fields, but only for
+ * the same model and a managed (non-adopted) Qoder launch. */
+export function resolveQoderEffortIntent(
+  ds: LaunchModelSession,
+  botCfg: LaunchModelBotConfig | undefined,
+  model: string | undefined,
+): QoderReasoningEffort | undefined {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg?.cliId;
+  const intent = ds.session.qoderEffortIntent;
+  if (cliId !== 'qodercli' || !intent || !isQoderReasoningEffort(intent.effort) || isPinSuspendedForAdopt(ds)) return;
+  if (intent.model?.trim() && intent.model.trim().toLowerCase() !== model?.trim().toLowerCase()) return;
+  return intent.effort;
+}
+
 /** A topic override is used only for the model it was chosen for. */
 export function resolveTopicReasoningEffort(
   session: { topicReasoningEffort?: { model: string; effort: CodexReasoningEffort } },
@@ -201,14 +220,15 @@ export function resolveSessionLaunchEffort(
   fallback: CodexReasoningEffort | undefined,
 ): CodexReasoningEffort | undefined {
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  // A saved Claude preference survives an incompatible launch model. Cold
-  // resume and in-worker restart both omit it until the model supports it.
-  const compatible = cliId === 'claude-code' && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
+  if (resolveQoderEffortIntent(ds, botCfg, model)) return undefined;
+  // A saved Claude / Qoder preference survives an incompatible launch model.
+  // Cold resume and in-worker restart omit it until the model supports it.
+  const compatible = (cliId === 'claude-code' || cliId === 'qodercli') && fallback && !cliModelMayKeepReasoningEffort(cliId, model, fallback)
     ? undefined : fallback;
   const prior = resolveTopicReasoningEffort(ds.session, cliId, model, compatible);
   const pin = ds.session.modelPin;
   if (pin && ds.session.dispatchLaunchSpec) return ds.session.dispatchLaunchSpec.effective.reasoningEffort;
-  if (!pin?.effort || !cliMatchesBot(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
+  if (!pin?.effort || !modelPinMatchesCli(ds.session, botCfg) || isPinSuspendedForAdopt(ds)) return prior;
   // Claude gateways can assign different capabilities to case-distinct IDs.
   const sameModel = cliId === 'claude-code' ? pin.model === model : pin.model.toLowerCase() === model?.toLowerCase();
   if (!sameModel) return prior;
@@ -224,9 +244,10 @@ export function resolveSessionModelPinView(
   botCfg?: LaunchModelBotConfig,
 ) {
   const model = resolveSessionLaunchModel(ds, botCfg);
-  const effort = resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
+  const effort = resolveQoderEffortIntent(ds, botCfg, model)
+    ?? resolveSessionLaunchEffort(ds, botCfg, model, ds.session.reasoningEffort);
   const cliId = ds.session.cliId ?? botCfg?.cliId ?? '';
-  const currentEffort = cliId === 'claude-code' ? ds.activeReasoningEffort
+  const currentEffort = (cliId === 'claude-code' || cliId === 'qodercli') ? ds.activeReasoningEffort
     : resolveTopicReasoningEffort(ds.session, cliId, ds.activeModel, undefined) ?? ds.session.reasoningEffort ?? ds.activeReasoningEffort;
   return modelPinView(ds.session, botCfg, { spawnModelOverride: ds.spawnModelOverride, model, effort,
     currentModel: ds.activeModel, currentEffort, adopted: isPinSuspendedForAdopt(ds) });
