@@ -9,13 +9,17 @@
  * strip removes the angle brackets but leaves the block's body in the visible
  * text, so the whole element (tags + body) must go.
  *
- * Scope includes Botmux-owned blocks that may be appended after bare user text;
- * leading blocks remain handled by the envelope-aware extractors.
+ * Scope is deliberately limited to `<botmux_formatting>`: other leading blocks
+ * (e.g. `<session_id>` on envelope-less codex shapes) pre-date this feature on
+ * the same unreachable-in-practice picker path and changing their handling here
+ * would mix an unrelated behavior change into the feature.
  */
 export function stripBotmuxDisplayBlocks(text: string): string {
   return text
-    .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
     .replace(/<botmux_formatting>[\s\S]*?<\/botmux_formatting>/g, ' ')
+    // response-style rides the same appended-after-user shape in bare
+    // (transcript + solo) turns, so title/picker mirrors must drop it too.
+    .replace(/<botmux_response_style>[\s\S]*?<\/botmux_response_style>/g, ' ')
     .replace(/<message_location\b[^>]*\/>/g, ' ')
     .replace(/<cross_chat_reply_hint\b[^>]*>[\s\S]*?<\/cross_chat_reply_hint>/g, ' ');
 }
@@ -41,8 +45,8 @@ export const BOTMUX_ENVELOPE_TAGS: ReadonlySet<string> = new Set([
   'project_group_mode',
   'botmux_steward',
   'summary_memory',
-  'botmux_response_style',
   'botmux_reminder',
+  'botmux_response_style',
   'botmux_formatting',
   'whiteboard',
   'botmux_group_join',

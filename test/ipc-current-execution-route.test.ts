@@ -65,6 +65,26 @@ async function startProvenPlatformTurn() {
   return { ds, turnId, attest, botConfig, dataDir };
 }
 
+function promoteBotOwner(ds: any, botConfig: any): void {
+  ds.managedTurnOrigin.callerOpenId = 'ou_sourcebot';
+  ds.managedTurnOrigin.trustedCaller = {
+    requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+    requestLarkAppId: 'cli_execution', senderType: 'bot',
+    botOwner: {
+      openId: 'ou_boundowner', unionId: 'on_boundowner',
+      email: 'bound@example.com', source: 'bot_config',
+    },
+  };
+  botConfig.triggerUserAuth.allowBotActorOwner = true;
+}
+
+async function requestExecutionIdentity(ds: any, fields: Record<string, unknown> = {}) {
+  return fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+  });
+}
+
 async function request(body: unknown) {
   return fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -187,15 +207,19 @@ describe('POST /api/current-execution', () => {
     expect((await classify()).status).toBe(403);
   });
 
-  it('serves only the current request credential, including after expiry or loss of its binding', async () => {
-    const { ds, dataDir } = await startProvenPlatformTurn();
+  it.each(['bytedcli', 'bitscli', 'codebase'] as const)('serves only the current request credential for %s without operation admission', async tool => {
+    const { ds, botConfig, dataDir } = await startProvenPlatformTurn();
     const turnId = 'trg_runas_webhook_bound';
+    botConfig.triggerUserAuth.gitTokenExchangeUrl = 'https://code.example.test/exchange';
+    vi.spyOn(await import('../src/platform/platform-http.js'), 'postJson').mockResolvedValue({
+      status: 200, json: { code: 0, data: { code_base_token: 'current.code.token' } },
+    });
     ds.managedTurnOrigin.turnId = turnId;
     const credentials = await import('../src/core/webhook-tool-credential.js');
     const allow = vi.spyOn(await import('../src/im/lark/event-dispatcher.js'), 'canOperate').mockReturnValue(true);
     const fetchIdentity = (fields: Record<string, unknown> = {}) => fetch(`http://127.0.0.1:${ipc!.port}/api/current-execution-identity`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: ds.session.sessionId, tool: 'bytedcli', ...fields }),
+      body: JSON.stringify({ sessionId: ds.session.sessionId, tool, ...fields }),
     });
     try {
       writeSessionIdentity(dataDir, ds.session.sessionId, {
@@ -207,13 +231,16 @@ describe('POST /api/current-execution', () => {
         async () => ({ status: 200, json: { jwt: token, username: 'caller', expiresAt: Date.now() + 60_000 } }),
         { machineId: 'test-machine', machineToken: 'test-token', platformUrl: 'https://platform.example.test' },
       )).toBe(true);
-      const verified = await (await fetchIdentity({ region: 'cn' })).json();
-      expect(verified.env).toContain(token);
+      const verifiedResponse = await fetchIdentity(tool === 'bytedcli' ? { region: 'cn' } : {});
+      expect(verifiedResponse.status).toBe(200);
+      const verified = await verifiedResponse.json();
+      expect(verified.env).toContain(tool === 'codebase' ? 'current.code.token' : token);
       expect(verified.env).not.toContain('stored.user.token');
-      expect(allow).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, ds.managedTurnOrigin.callerOpenId, 'on_caller');
+      expect(allow).not.toHaveBeenCalled();
       expect((await fetchIdentity({ as: 'ou_else' })).status).toBe(403);
       allow.mockReturnValue(false);
-      expect((await (await fetchIdentity()).json()).env).toContain("BOTMUX_IDENTITY_MODE='denied'");
+      expect((await (await fetchIdentity()).json()).env).toBe(verified.env);
+      expect(allow).not.toHaveBeenCalled();
       allow.mockReturnValue(true);
       credentials.clearWebhookToolCredential(turnId);
       const missing = await (await fetchIdentity()).json();
@@ -343,6 +370,75 @@ describe('POST /api/current-execution', () => {
       expect(stale.code).toBe(77); expect(stale.stdout).toBe('');
     } finally { rmSync(dataDir, { recursive: true, force: true }); }
   });
+  it.each([
+    {
+      name: 'promotion opt-in closes',
+      invalidate: async (_ds: any, botConfig: any) => { botConfig.triggerUserAuth.allowBotActorOwner = false; },
+    },
+    {
+      name: 'owner becomes blocked',
+      invalidate: async (ds: any, _botConfig: any) => {
+        const bots = await import('../src/bot-registry.js');
+        (bots.getBot(ds.larkAppId) as any).resolvedBlockedUsers = ['ou_boundowner'];
+      },
+    },
+    {
+      name: 'another human interjects',
+      invalidate: async (ds: any, _botConfig: any) => {
+        ds.managedTurnOrigin.speakers = [{ openId: 'ou_otherhuman', turnId: 'om_interject' }];
+      },
+    },
+    {
+      name: 'provenance becomes incomplete',
+      invalidate: async (ds: any, _botConfig: any) => { ds.managedTurnOrigin.provenanceIncomplete = true; },
+    },
+  ])('revokes and clears published bot-owner identity when $name', async ({ invalidate }) => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    writeSessionIdentity(dataDir, ds.session.sessionId, {
+      tool: 'bytedcli', cloudJwt: 'owner-secret-jwt', turnId, openId: 'ou_boundowner',
+    }, 'proven');
+    try {
+      const before = await requestExecutionIdentity(ds);
+      expect(before.status).toBe(200);
+      expect(JSON.stringify(await before.json())).toContain('owner-secret-jwt');
+      await invalidate(ds, botConfig);
+      const after = await requestExecutionIdentity(ds);
+      expect(after.status).toBe(403);
+      expect(JSON.stringify(await after.json())).not.toContain('owner-secret-jwt');
+      expect(recallProvenIdentityContent(dataDir, ds.session.sessionId, turnId, 'bytedcli')).toBeUndefined();
+    } finally { rmSync(dataDir, { recursive: true, force: true }); }
+  });
+
+  it('uses the promoted owner for platform renewal without enabling explicit speaker switching', async () => {
+    const { ds, botConfig, dataDir, turnId } = await startProvenPlatformTurn();
+    promoteBotOwner(ds, botConfig);
+    const { publishTurnCliIdentity } = await import('../src/core/turn-cli-identity.js');
+    const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
+    const cloudJwt = `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: Date.now() / 1000 + 3600 })).toString('base64url')}.fixture`;
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_boundowner',
+      requestGrant: async () => ({ ok: true, value: {
+        tool: 'bytedcli', unionId: 'on_boundowner', expiresAt: Date.now() + 3_600_000,
+        variables: { BYTEDCLI_USER_CLOUD_JWT: cloudJwt },
+      } }),
+    });
+    try {
+      await publishTurnCliIdentity({ botConfig, sessionDataDir: dataDir, sessionId: 's-execution',
+        senderOpenId: 'ou_boundowner', turnId, storageModel: 'proven' });
+      const switched = await requestExecutionIdentity(ds, { as: 'ou_boundowner' });
+      expect(switched.status).toBe(403);
+      expect(JSON.stringify(await switched.json())).not.toContain(cloudJwt);
+      const response = await requestExecutionIdentity(ds, { region: 'cn' });
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toContain(cloudJwt);
+    } finally {
+      __setPlatformCredentialDepsForTest(null);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('returns a distinct terminal error when the proven material is gone', async () => {
     const ds = session();
     vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 's-execution' ? ds : undefined);
@@ -891,6 +987,11 @@ describe('POST /api/current-execution', () => {
             expect(result).toMatchObject({ status: 403, body: {
               reason: scenario === 'worker replaced' ? 'lineage_unproven' : 'bytecloud_region_authorization_required',
             } });
+            // The re-authorization refusal carries the generic credentials
+            // page; the lineage refusal must not invent one.
+            expect(result.body.authorizeUrl).toBe(
+              scenario === 'reauth required' ? 'https://platform.example.test/credentials' : undefined,
+            );
             expect(result.body.env).toBeUndefined();
             expect(published()).toBe(initial);
             return;
@@ -1007,6 +1108,7 @@ describe('POST /api/current-execution', () => {
       const response = await fetchIdentity();
       if (requiresAuthorization) {
         expect(response).toMatchObject({ status: 403, body: { reason: 'codebase_grant_authorization_required' } });
+        expect(response.body.authorizeUrl).toBe('https://platform.example.test/credentials');
         expect(response.body.env).toBeUndefined();
         expect(envFor('codebase')).toContain(`CODEBASE_CLI_USER_JWT='${originalCode}'`);
         expect(await fetchIdentity()).toEqual(response);

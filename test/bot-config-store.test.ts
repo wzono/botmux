@@ -253,10 +253,11 @@ describe('bot-config store', () => {
   });
 
   it('does not apply the cliConfigDir generation gate to CLIs that do not support config dir', async () => {
-    const { store } = await loaded({ cliId: 'codex', model: 'opus' });
+    // Codex now honors cliConfigDir (CODEX_HOME); relay remains an unsupported CLI.
+    const { store } = await loaded({ cliId: 'relay', model: 'opus' });
     const model = store.findConfigField('model')!;
     const r = await store.applyConfigField('app_default', model, 'gpt-5', {
-      selectionKey: 'codex',
+      selectionKey: 'relay',
       cliConfigDir: '/profiles/whatever',
       requirePickerModelChoice: true,
     });
@@ -1274,6 +1275,29 @@ describe('bot-config store', () => {
     if (!bad.ok) expect(bad.reason).toMatch(/^invalid_provider_recovery: /);
     expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
     expect(readConfig().providerRecovery).toBeUndefined();
+  });
+
+  it('stores a per-bot idleAutoCompact default, survives a reload, rejects bad values and unsets', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('idleAutoCompact')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, minutes: 50, notify: 'compacted' };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    expect(readConfig().idleAutoCompact).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((c: any) => cold.registry.registerBot(c));
+    expect(cold.registry.getBot('app_default').config.idleAutoCompact).toEqual(value);
+    for (const badValue of [{ minutes: 60 }, { notify: 'some' }, { enabled: 'yes' }, { minContextTokens: 1 }]) {
+      const bad = store.coerceConfigValue(spec, JSON.stringify(badValue));
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.reason).toMatch(/^invalid_idle_auto_compact: /);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().idleAutoCompact).toBeUndefined();
   });
 
   it('keeps CLI progress notices and prompt-cache configuration independent across reload and unset', async () => {
@@ -2854,6 +2878,34 @@ describe('bot-config store', () => {
     expect(store.getConfigCardData('app_default')?.customPassthroughCommands).toBe('/goal /export');
     const { store: store2 } = await loaded();
     expect(store2.getConfigCardData('app_default')?.customPassthroughCommands).toBeNull();
+  });
+
+  it('persists the document delivery opt-in without erasing it when identity mode changes, and unsets to off', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('larkBotDocumentDelivery')!;
+    expect(spec).toBeDefined();
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
+    expect(store.coerceConfigValue(spec, 'not-boolean')).toMatchObject({ ok: false });
+    expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
+    expect(await store.applyConfigField('app_default', spec, true)).toMatchObject({ ok: true });
+    expect(readConfig().larkBotDocumentDelivery).toBe(true);
+    expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBe(true);
+    for (const policy of [
+      { enabled: true, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' },
+      { enabled: false, capabilities: ['bytecloud'], bytecloudExecution: 'read-machine-write-actor' },
+      { enabled: true, capabilities: ['lark-user', 'bytecloud'], bytecloudExecution: 'trigger-user' },
+    ]) {
+      const authSpec = store.findConfigField('triggerUserAuth')!;
+      const parsed = store.coerceConfigValue(authSpec, JSON.stringify(policy));
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) expect(await store.applyConfigField('app_default', authSpec, parsed.value)).toMatchObject({ ok: true });
+      expect(readConfig().larkBotDocumentDelivery).toBe(true);
+      expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBe(true);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig()).not.toHaveProperty('larkBotDocumentDelivery');
+    expect(registry.getBot('app_default').config.larkBotDocumentDelivery).toBeUndefined();
+    expect(store.getConfigCardData('app_default')?.booleans.find(b => b.key === 'larkBotDocumentDelivery')?.on).toBe(false);
   });
 
   it('larkUserOwnerFallback is default on: only off is stored, it applies at once, and the /botconfig card shows the live state', async () => {

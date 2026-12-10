@@ -732,12 +732,6 @@ export function scrubSessionCliHomeEnv(env: NodeJS.ProcessEnv): void {
  * REDACTED_CHILD_ENV_KEYS so a server botmux bootstraps can never seed them
  * into its global env either.
  */
-export {
-  TRAEX_OCCUPANT_ID_ENV_KEY,
-  TRAEX_DOMAIN_KEY_ENV_KEY,
-  TRAEX_SNAPSHOT_DIR_ENV_KEY,
-} from './traex-runtime-env.js';
-
 export const BOTMUX_INJECTED_ENV_KEYS = [
   '__OWNER_OPEN_ID',
   'BOTMUX',
@@ -745,10 +739,6 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // carry both through strict workers/panes and scrub stale values on reuse.
   'BOTMUX_LARK_MENTION_POLICY',
   'BOTMUX_LARK_MENTION_APP_ID',
-  'BOTMUX_TRAEX_OCCUPANT_ID',
-  'BOTMUX_TRAEX_DOMAIN_KEY',
-  'BOTMUX_TRAEX_SNAPSHOT_DIR',
-  'TRAEX_CODE_MODE_HOST_PATH',
   // Trusted runtime wrapper root, refreshed by the worker after env scrubbing.
   'BOTMUX_WRAPPER_BIN',
   // Per-launch Aiden Codex shim configuration. Forward only into the owning
@@ -794,6 +784,12 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   'BOTMUX_MCP_GATEWAY_SOCKET',
   'BOTMUX_MCP_GATEWAY_REQUIRED',
   'BOTMUX_MCP_GATEWAY_INSTALL_ENTRY',
+  // AtomCode ACP dynamic MCP server config: normalized JSON that may carry HTTP
+  // Bearer headers. The worker synthesizes it per launch into childEnv and the
+  // atomcode runner consumes it; tmux/zellij/zmx panes only receive keys on
+  // this transport list, so it must ride the same per-pane channel as the MCP
+  // socket capability (PTY inherits childEnv wholesale).
+  'BOTMUX_ATOMCODE_MCP_SERVERS_JSON',
   // Public per-session plugin action selectors. This lets isolated and remote
   // CLIs validate interactive cards without reading host-only plugin files.
   'BOTMUX_PLUGIN_CARD_ACTION_CAPABILITIES',
@@ -927,6 +923,7 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // every governed call silently resolves the real tool and runs as the machine
   // account.
   'BOTMUX_IDENTITY_BIN',
+  'BOTMUX_IDENTITY_ORIG_SHELL',
   'BOTMUX_WRAPPER_BIN',
   'BOTMUX_LARK_TOOL_BINDING',
   'ZDOTDIR',
@@ -992,9 +989,6 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
 export const SESSION_TURN_MARKER_ENV_KEYS = [
   // "Runs inside botmux" pane marker; pane wrapper injects it per session.
   'BOTMUX',
-  'BOTMUX_TRAEX_OCCUPANT_ID',
-  'BOTMUX_TRAEX_DOMAIN_KEY',
-  'TRAEX_CODE_MODE_HOST_PATH',
   // Turn/session routing identity (worker-injected per pane/turn).
   'BOTMUX_SESSION_ID',
   'BOTMUX_CHAT_ID',
@@ -1307,6 +1301,22 @@ export function isCliIdentityPath(value: string | undefined): boolean {
   return !!value && /(?:^|[\\/])cli-identity[\\/][^\\/]+\.bin(?:[\\/]|$)/.test(value);
 }
 
+/** The host shell behind an active per-session Bash shim, never another shim. */
+export function cliIdentityOriginalShell(env: NodeJS.ProcessEnv): string | undefined {
+  if (!isCliIdentityPath(env.SHELL)) return undefined;
+  const original = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+  return original && !isCliIdentityPath(original) ? original : undefined;
+}
+
+/** Add the real shell to sandbox exec grants only when its shim is active. */
+export function execEntriesWithCliIdentityShell(
+  entries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const original = cliIdentityOriginalShell(env);
+  return original ? [...entries, original] : [...entries];
+}
+
 export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   delete env.BOTMUX_LARK_TOOL_BINDING;
   const bin = env.BOTMUX_IDENTITY_BIN?.replace(/[\\/]+$/, '');
@@ -1325,6 +1335,11 @@ export function scrubCliIdentityEnv(env: NodeJS.ProcessEnv): void {
   }
   for (const key of ['ZDOTDIR', 'BASH_ENV', 'GIT_ASKPASS']) {
     if (managed(env[key])) delete env[key];
+  }
+  if (managed(env.SHELL)) {
+    const origShell = env.BOTMUX_IDENTITY_ORIG_SHELL?.trim();
+    if (origShell && !managed(origShell)) env.SHELL = origShell;
+    else delete env.SHELL;
   }
   for (const key of Object.keys(env)) {
     if (key.startsWith('BOTMUX_IDENTITY_')) delete env[key];

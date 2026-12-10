@@ -38,7 +38,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => {
 
 const mockIsInChat = vi.fn(async () => true);
 vi.mock('../src/services/groups-store.js', () => ({
-  isInChat: (...args: any[]) => mockIsInChat(...args),
+  botInChat: (...args: any[]) => mockIsInChat(...args),
 }));
 
 vi.mock('../src/services/oncall-store.js', () => ({
@@ -859,6 +859,28 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(res.triggerId).toMatch(/^trg_runas_/);
       expect(ds.session.replyTargets?.[res.triggerId!]?.senderOpenId).toBe(PERSON);
       expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([{ scope: [CHAT] }, { scope: [] }])('admits an existing session inside the trusted connector scope $scope', async ({ scope }) => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: scope,
+      });
+      expect(result.ok).toBe(true);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect((send.mock.calls[0]![0] as PendingCliInput).trustedCaller?.requestUserOpenId).toBe(PERSON);
+    });
+
+    it('rejects a sessionId outside the connector scope even when the supplied chatId is allowed', async () => {
+      const send = vi.fn();
+      const ds = existingDs({ worker: { send } as any });
+      const result = await triggerSessionTurn(runAsRequest({ chatId: 'oc_allowed', sessionId: 'sess_existing' }), {
+        ...deps(new Map([[sessionKey(ROOT, APP), ds]])), verifiedUserWebhook: true, webhookChatScope: ['oc_allowed'],
+      });
+      expect(result).toMatchObject({ ok: false, errorCode: 'chat_not_allowed' });
+      expect(admit).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     });
 
     it('keeps the verified person and the untrusted webhook event on the same turn', async () => {

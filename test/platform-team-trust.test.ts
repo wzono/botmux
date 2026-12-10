@@ -18,11 +18,11 @@ import { config } from '../src/config.js';
 import { registerBot } from '../src/bot-registry.js';
 import { canOperate, canOperateBotSender, canRunDaemonCommand, evaluateBotTalk, evaluateTalk, isTrustedTeamBotSender, learnTeamBotFromGroupMessage } from '../src/im/lark/event-dispatcher.js';
 import { applyPlatformTeamSync } from '../src/services/platform-team-store.js';
-import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { cardClickOperatorIsBotOrApp } from '../src/services/card-click-turn-bind.js';
 import { resolveDashboardScheduleCreator } from '../src/core/dashboard-schedule-creator.js';
 import { resolveDashboardWorkflowInitiator } from '../src/core/workflow-initiator.js';
 import { resolvePluginCardPrivileges } from '../src/core/plugins/card-actions/privileges.js';
+import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { isTeamBot, recordTeamBot } from '../src/services/team-bots-store.js';
 import { recordTeamGroup } from '../src/services/team-groups-store.js';
 

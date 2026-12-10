@@ -49,6 +49,7 @@ import * as topicSources from '../src/services/topic-search/sources.js';
 import type { Session } from '../src/types.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput } from '../src/core/session-manager.js';
 import { claimPromptContext, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { invalidateCustomizationCache, setResponseStyle } from '../src/services/customization-store.js';
 
 const SESSION_ID = 'related-hook-session';
 const TURN_ID = 'related-turn-1';
@@ -216,21 +217,35 @@ describe('related topic prompt integration', () => {
     expect(result.content).not.toContain('<user_message>');
   });
 
-  it('preserves related topics ahead of optional response style when their budgets collide', () => {
-    const mentions = Array.from({ length: 65 }, (_, index) => ({
-      name: `Collaborator_${index}_${'x'.repeat(30)}`, openId: `ou_${String(index).padStart(32, '0')}`,
-    }));
-    const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) =>
-      summary(`om_priority_${i}`, `s_priority_${i}`, `priority topic ${i}`)));
-    const result = buildNewTopicCliInput('work-priority', SESSION_ID, 'claude-code', undefined,
-      undefined, mentions, undefined, undefined, { name: 'Bot', openId: 'ou_bot' }, undefined, undefined,
-      openingArgs(related));
-    const envelope = claimPromptContext(SESSION_ID, TURN_ID, fingerprintPromptText(result.content), prefixOf(result.content));
-    expect(envelope).toBeDefined();
-    expect(envelope!.length).toBeLessThanOrEqual(8000);
-    expect(envelope).toContain('<related_topics');
-    expect(envelope).toContain('priority topic 0');
-    expect(envelope).not.toContain('<botmux_response_style>');
+  it('keeps related topics ahead of the optional response style when both want the budget', () => {
+    // Discriminating regression for assembly-repairs/response-style-hook-budget.patch.
+    // The operator rule (~1.3KB) and a large related-topics hint compete for the same
+    // 8000-char hook envelope. Without the repair the style block joins the core first,
+    // relatedTopics is fitted into whatever is left, and this opening either loses the
+    // topics or overflows (claimPromptContext returns undefined). With the repair
+    // relatedTopics stays intact and the optional style block is simply omitted.
+    const style = '按任务自适应组织回复：' + '先给结果或动作，再补证据。'.repeat(80);
+    setResponseStyle('zh', style);
+    invalidateCustomizationCache();
+    try {
+      const mentions = Array.from({ length: 65 }, (_, index) => ({
+        name: `Collaborator_${index}_${'x'.repeat(30)}`, openId: `ou_${String(index).padStart(32, '0')}`,
+      }));
+      const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) =>
+        summary(`om_priority_${i}`, `s_priority_${i}`, `priority topic ${i}`)));
+      const result = buildNewTopicCliInput('work-priority', SESSION_ID, 'claude-code', undefined,
+        undefined, mentions, undefined, undefined, { name: 'Bot', openId: 'ou_bot' }, undefined, undefined,
+        openingArgs(related));
+      const envelope = claimPromptContext(SESSION_ID, TURN_ID, fingerprintPromptText(result.content), prefixOf(result.content));
+      expect(envelope).toBeDefined();
+      expect(envelope!.length).toBeLessThanOrEqual(8000);
+      expect(envelope).toContain('<related_topics');
+      expect(envelope).toContain('priority topic 0');
+      expect(envelope).not.toContain('<botmux_response_style>');
+    } finally {
+      setResponseStyle('zh', null);
+      invalidateCustomizationCache();
+    }
   });
 
   it('uses the live session watermark in the production builder, including a later tag change', () => {

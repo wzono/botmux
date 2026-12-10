@@ -49,6 +49,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['POST', '/api/bots/cli_a/bytedcli-command-discovery', '/api/bot-bytedcli-command-discovery', 'json'],
   ['PUT', '/api/bots/cli_a/lark-tool-binding', '/api/bot-lark-tool-binding', 'raw'],
   ['PUT', '/api/bots/cli_a/lark-user-owner-fallback', '/api/bot-lark-user-owner-fallback', 'raw'],
+  ['PUT', '/api/bots/cli_a/lark-bot-document-delivery', '/api/bot-lark-bot-document-delivery', 'json'],
   ['PUT', '/api/bots/cli_a/auto-avoid-approval', '/api/bot-auto-avoid-approval', 'raw'],
   ['GET', '/api/bots/cli_a/trigger-user-auth-status', '/api/bot-trigger-user-auth-status', 'none'],
   ['PUT', '/api/bots/cli_a/riff', '/api/bot-riff', 'raw'],
@@ -280,6 +281,7 @@ describe('handleDaemonProxyRoute: JSON-validated routes', () => {
   it.each([
     ['reply-style', '/api/bot-reply-style', REPLY_STYLE_REQUEST_MAX_BYTES],
     ['ask-option-layout', '/api/bot-ask-option-layout', ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES],
+    ['lark-bot-document-delivery', '/api/bot-lark-bot-document-delivery', 1024],
   ])('%s: forwards the re-serialised JSON to the exact daemon route', async (segment, upstream) => {
     const out = await runProxyRoute({ method: 'PUT', url: `/api/bots/cli_a/${segment}`, body: ' { "a" : [1, 2] } ' });
     expect(out.proxyCalls).toEqual([{
@@ -292,6 +294,7 @@ describe('handleDaemonProxyRoute: JSON-validated routes', () => {
   it.each([
     ['reply-style', REPLY_STYLE_REQUEST_MAX_BYTES],
     ['ask-option-layout', ASK_OPTION_LAYOUT_REQUEST_MAX_BYTES],
+    ['lark-bot-document-delivery', 1024],
   ])('%s: maps malformed JSON to 400 bad_json and an oversized body to 413 body_too_large', async (segment, maxBytes) => {
     const malformed = await runProxyRoute({ method: 'PUT', url: `/api/bots/cli_a/${segment}`, body: '{oops' });
     expect(malformed.head).toEqual([400, JSON_HEAD]);
@@ -350,6 +353,17 @@ describe('handleDaemonProxyRoute: body-less and path-rewriting routes', () => {
     expect(out.proxyCalls[0]!.path).toBe('/api/feedback-effective?chatId=oc_1&x=%E4');
     const bare = await runProxyRoute({ method: 'GET', url: '/api/bots/cli_a/feedback/effective' });
     expect(bare.proxyCalls[0]!.path).toBe('/api/feedback-effective');
+  });
+
+  it.each(['/api/bots/cli_a/feedback', '/api/bots/cli_a/chats/oc_1/feedback'])('forwards reviewer warnings unchanged from %s', async url => {
+    const response = {
+      ok: true,
+      feedback: { enabled: true, audience: 'reviewers', reviewers: ['outside@example.test', 'busy@example.test'] },
+      reviewerWarnings: { unresolved: ['outside@example.test'], transient: ['busy@example.test'] },
+    };
+    const out = await runProxyRoute({ method: 'PUT', url, body: '{}', upstream: Response.json(response) });
+    expect(out.head?.[0]).toBe(200);
+    expect(JSON.parse(out.body!)).toEqual(response);
   });
 
   it('chat-feedback decodes then re-encodes the chat id into the upstream path', async () => {

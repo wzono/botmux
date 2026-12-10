@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   buildFsPolicy,
+  canonicalizeUserAllowRules,
   mergeFsRules,
   accessForPath,
   normalizeFsPath,
@@ -16,6 +18,8 @@ import {
   computeNoTransportAuthorityRoots,
   larkCliLinuxStorePath,
   larkCliChildDataRoot,
+  allowsLarkCliOwnKeys,
+  resolveSandboxLarkCliDataDirPin,
   resolveLarkCliLinuxStoreDir,
   cleanPosixAbsPath,
   FsPolicyConfigError,
@@ -47,6 +51,154 @@ const ctx = (o: Partial<FsPolicyContext> = {}): FsPolicyContext => ({
   botHome: '/Users/u/.botmux/bots/cli_self',
   redirectedCliData: true,
   ...o,
+});
+
+describe('Linux 沙箱 lark-cli 数据根', () => {
+  const sandboxHome = '/home/u';
+  const defaultRoot = sandboxHome + '/.local/share';
+  function pin(rawEnvDataDir: string | undefined, allowDefaultUnset = true) {
+    return resolveSandboxLarkCliDataDirPin({
+      rawEnvDataDir, canonicalStore: resolveLarkCliLinuxStoreDir(rawEnvDataDir, sandboxHome),
+      sandboxHome, allowDefaultUnset,
+    });
+  }
+
+  it.each([undefined, ''])('宿主值 %j 允许普通会话的 wrapper 选用数据根', raw => {
+    expect(pin(raw)).toEqual({ mode: 'unset', reason: 'default-unset' });
+  });
+
+  it('HOME 为根目录时默认数据根为 /.local/share', () => {
+    expect(resolveSandboxLarkCliDataDirPin({
+      rawEnvDataDir: undefined, canonicalStore: '/.local/share/lark-cli', sandboxHome: '/', allowDefaultUnset: true,
+    })).toEqual({ mode: 'unset', reason: 'default-unset' });
+  });
+
+  it.each([
+    [defaultRoot, defaultRoot], ['/data/custom', '/data/custom'], ['/data/other/../custom', '/data/custom'],
+    ['relative', defaultRoot], ['~/relative', defaultRoot], ['/invalid/\x01root', defaultRoot],
+  ])('显式宿主值 %j 固定为 %s', (raw, path) => {
+    expect(pin(raw)).toEqual({ mode: 'set', path });
+  });
+
+  it.each([
+    { larkTransportEnabled: false }, { withholdSendCredential: true }, { assistantMode: true },
+  ])('受限会话 %j 固定到默认根', flags => {
+    expect(pin(undefined, allowsLarkCliOwnKeys(flags))).toEqual({ mode: 'set', path: defaultRoot });
+  });
+
+  it('分别处理 HOME、默认数据根、自定义数据根及异名叶子的 symlink', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'lark-pin-')));
+    const home = join(root, 'home');
+    const alias = join(root, 'home-link');
+    const share = join(home, '.local/share');
+    const data = join(root, 'data');
+    const decide = (rawEnvDataDir?: string) => resolveSandboxLarkCliDataDirPin({
+      rawEnvDataDir, sandboxHome: realpathSync(alias), allowDefaultUnset: true,
+      canonicalStore: realpathSync(resolveLarkCliLinuxStoreDir(rawEnvDataDir, alias)),
+    });
+    try {
+      mkdirSync(join(share, 'lark-cli'), { recursive: true });
+      symlinkSync(home, alias);
+      expect(decide()).toEqual({ mode: 'unset', reason: 'default-unset' });
+
+      mkdirSync(join(data, 'lark-cli'), { recursive: true });
+      rmSync(share, { recursive: true });
+      symlinkSync(data, share);
+      expect(decide()).toEqual({ mode: 'set', path: data });
+      expect(decide(share)).toEqual({ mode: 'set', path: data });
+
+      rmSync(join(data, 'lark-cli'), { recursive: true });
+      mkdirSync(join(root, 'keys'));
+      symlinkSync(join(root, 'keys'), join(data, 'lark-cli'));
+      expect(decide(share)).toEqual({ mode: 'unset', reason: 'non-lark-cli-leaf' });
+      for (const flags of [
+        { larkTransportEnabled: false },
+        { withholdSendCredential: true },
+        { assistantMode: true },
+      ]) {
+        expect(resolveSandboxLarkCliDataDirPin({
+          rawEnvDataDir: share,
+          sandboxHome: realpathSync(alias),
+          allowDefaultUnset: allowsLarkCliOwnKeys(flags),
+          canonicalStore: realpathSync(resolveLarkCliLinuxStoreDir(share, alias)),
+        })).toEqual({ mode: 'set', path: join(realpathSync(alias), '.local/share') });
+      }
+      expect(() => resolveSandboxLarkCliDataDirPin({
+        rawEnvDataDir: share,
+        sandboxHome: 'relative-home',
+        allowDefaultUnset: false,
+        canonicalStore: join(root, 'keys'),
+      })).toThrow(FsPolicyConfigError);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])('自定义根与默认库物理路径同时受保护，transport=%s', larkTransportEnabled => {
+    const custom = '/data/custom/lark-cli';
+    const physicalDefault = '/data/share/lark-cli';
+    const policy = buildFsPolicy(ctx({
+      platform: 'linux', homeDir: sandboxHome, larkTransportEnabled,
+      larkCliLinuxStore: custom, larkCliLinuxDefaultStore: physicalDefault,
+      userPaths: { readOnly: ['/data'] },
+    }));
+    for (const store of [defaultRoot + '/lark-cli', physicalDefault, custom]) {
+      expect(accessForPath(policy.rules, store).access).toBe('deny');
+      expect(accessForPath(policy.rules, store + '/appsecret_cli_other.enc').access).toBe('deny');
+      for (const name of ['master.key', 'appsecret_cli_self.enc']) {
+        expect(accessForPath(policy.rules, store + '/' + name).access).toBe(larkTransportEnabled ? 'readOnly' : 'deny');
+      }
+    }
+  });
+
+  it('策略层与编译层归一用户 symlink 授权，阻止别名绕过物理库 deny', () => {
+    const custom = '/data/custom/lark-cli';
+    const storeAlias = '/tmp/alias-store';
+    const siblingAlias = '/tmp/alias-sibling';
+    const okDir = '/tmp/normal-dir';
+    const okAlias = '/tmp/alias-normal';
+    const links: Record<string, string> = {
+      [storeAlias]: custom,
+      [siblingAlias]: custom + '/appsecret_cli_other.enc',
+      [okAlias]: okDir,
+    };
+    const resolveRealPath = (p: string) => links[p] ?? p;
+
+    for (const larkTransportEnabled of [true, false]) {
+      const direct = buildFsPolicy(ctx({
+        platform: 'linux', homeDir: sandboxHome, larkTransportEnabled,
+        larkCliLinuxStore: custom,
+        userPaths: { readOnly: [storeAlias, okAlias], readWrite: [siblingAlias] },
+        resolveRealPath,
+      }));
+      expect(accessForPath(direct.rules, storeAlias).access).toBe('none');
+      expect(accessForPath(direct.rules, custom).access).toBe('deny');
+      expect(accessForPath(direct.rules, okDir).access).toBe('readOnly');
+      if (!larkTransportEnabled) {
+        expect(accessForPath(direct.rules, custom + '/appsecret_cli_other.enc').access).toBe('deny');
+      }
+    }
+
+    const rawPolicy = buildFsPolicy(ctx({
+      platform: 'linux', homeDir: sandboxHome, larkTransportEnabled: true,
+      larkCliLinuxStore: custom,
+      userPaths: { readOnly: [storeAlias, siblingAlias, okAlias] },
+    }));
+    const normalizedRules = canonicalizeUserAllowRules(rawPolicy.rules, resolveRealPath);
+    expect(accessForPath(normalizedRules, storeAlias).access).toBe('none');
+    expect(accessForPath(normalizedRules, siblingAlias).access).toBe('none');
+    expect(accessForPath(normalizedRules, custom).access).toBe('deny');
+    expect(accessForPath(normalizedRules, custom + '/appsecret_cli_other.enc').access).toBe('deny');
+    expect(accessForPath(normalizedRules, okDir).access).toBe('readOnly');
+
+    const compiled = compileToBwrap(
+      { ...rawPolicy, rules: normalizedRules },
+      { emptyDir: '/tmp/empty', emptiesDir: '/tmp/empties', chdir: '/Users/u/proj' },
+    );
+    expect(compiled.args).not.toContain(storeAlias);
+    expect(compiled.args).not.toContain(siblingAlias);
+    expect(compiled.args).toContain(okDir);
+  });
 });
 
 describe('ByteCloud protected ceilings', () => {
@@ -177,6 +329,33 @@ describe('buildFsPolicy', () => {
       expect(accessForPath(p.rules, path).access).toBe('deny');
     }
     expect(accessForPath(p.rules, `${sessionDataDir}/turn-send-ledger/s`).access).toBe('readWrite');
+  });
+
+  it.each(['darwin', 'linux'] as const)('keeps document delivery provenance inaccessible under every deeper grant on %s', platform => {
+    const homeDir = platform === 'darwin' ? '/Users/u' : '/home/u';
+    const sessionDataDir = `${homeDir}/custom-data`;
+    const defaultBotmuxHome = `${homeDir}/.botmux`;
+    const roots = [sessionDataDir, `${defaultBotmuxHome}/data`].map(dir => `${dir}/lark-document-delivery-v1`);
+    const p = buildFsPolicy(ctx({
+      platform, homeDir, workingDir: homeDir, sessionDataDir, defaultBotmuxHome,
+      botmuxHome: defaultBotmuxHome,
+      userPaths: { readWrite: [homeDir, ...roots.map(root => `${root}/nested`)] },
+      authPaths: roots.map(root => `${root}/nested/auth`),
+      mandatoryReadOnlyPaths: roots.map(root => `${root}/nested/record.json`),
+    }));
+    for (const root of roots) {
+      for (const path of [root, `${root}/request.json`, `${root}/nested/auth/token`, `${root}/nested/record.json`]) {
+        expect(accessForPath(p.rules, path).access).toBe('deny');
+      }
+    }
+    expect(accessForPath(p.rules, `${homeDir}/normal-project/report.xml`).access).toBe('readWrite');
+  });
+
+  it('rejects using the document delivery journal as the sandbox working directory', () => {
+    let failure: unknown;
+    try { buildFsPolicy(ctx({ workingDir: '/Users/u/.botmux/data/lark-document-delivery-v1' })); }
+    catch (error) { failure = error; }
+    expect(failure).toMatchObject({ kind: 'working-dir-is-host-only' });
   });
 
   it('keeps daemon host-only roots denied even under broad or nested allows', () => {
@@ -555,6 +734,8 @@ describe('buildFsPolicy', () => {
     // own BOT_HOME rw + own attachments ro (allow-listed elsewhere)
     expect(accessForPath(p.rules, '/Users/u/.botmux/bots/cli_self/claude/x').access).toBe('readWrite');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/attachments/cli_self/m/f.pdf').access).toBe('readWrite'); // botmux quoted downloads here
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m/f.pdf').access).toBe('readOnly'); // host downloads are immutable in-sandbox
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_other/m/f.pdf').access).toBe('deny');
     // ── everything else under ~/.botmux is DENY-BY-DEFAULT ('none') — no umbrella ──
     // credentials (codex critical finding): config.json voice keys, .env, webhook master key
     expect(accessForPath(p.rules, '/Users/u/.botmux/config.json').access).toBe('deny');
@@ -748,7 +929,16 @@ describe('buildFsPolicy', () => {
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/session-stores/cli_other').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/session-stores/cli_other/sessions.db').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/attachments/cli_self/m1/f.pdf').access).toBe('readWrite');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m1/f.pdf').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_other/m1/f.pdf').access).toBe('deny');
     expect(accessForPath(p.rules, '/Users/u/.botmux/data/attachments/cli_other/m1/f.pdf').access).toBe('deny');
+  });
+
+  it('host attachments stay read-only even when user sandboxPaths try to reopen them writable', () => {
+    const p = buildFsPolicy(ctx({
+      userPaths: { readWrite: ['/Users/u/.botmux/data/host-attachments/cli_self/m'] },
+    }));
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m/f.pdf').access).toBe('readOnly');
   });
 
   it('own role-library subtree is rw (enumerate/switch/create roles + post-switch knowledge writes); sibling bots’ libraries stay uncovered', () => {
@@ -1379,6 +1569,14 @@ describe('no-Lark-transport credential profile (larkTransportEnabled=false)', ()
     authPaths: ['/Users/u/.codex'],               // REAL codex-app CLI login/state surface
     ...o,
   }));
+
+  it('grants host attachments read-only under no-transport, without allowing user paths to reopen them', () => {
+    const p = noTransport({
+      userPaths: { readWrite: ['/Users/u/.botmux/data/host-attachments/cli_self/m'] },
+    });
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_self/m/f.pdf').access).toBe('readOnly');
+    expect(accessForPath(p.rules, '/Users/u/.botmux/data/host-attachments/cli_other/m/f.pdf').access).toBe('deny');
+  });
 
   it('grants the OWN statusline snapshot dir readWrite under no-transport too (siblings stay closed)', () => {
     const p = noTransport({ workingDir: '/Users/u/proj' });
@@ -2196,6 +2394,7 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
     botHome: `${botHome}/users/${owner}`,
     workingDir: `${botHome}/users/${owner}/work`,
     attachmentsBucket: `${sd}/attachments/cli_self/u/${owner}`,
+    hostAttachmentsBucket: `${sd}/host-attachments/cli_self/u/${owner}`,
     assistantMode: true,
     // 助理模式不授角色库：worker 传 undefined（这里 ctx 默认就没有 roleLibrarySubtree）。
   });
@@ -2257,6 +2456,13 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
     expect(accessForPath(p.rules, `${sd}/attachments/cli_self/u/${A}/om_1/a.png`).access).toBe('readWrite');
     expect(accessForPath(p.rules, `${sd}/attachments/cli_self/u/${B}/om_2/b.png`).access).toBe('deny');
     expect(accessForPath(p.rules, `${sd}/attachments/cli_self/om_3/c.png`).access).toBe('deny');
+  });
+
+  it('host attachments: only the owner host-only bucket is exposed, and always read-only', () => {
+    const p = buildFsPolicy(ownerCtx(A));
+    expect(accessForPath(p.rules, `${sd}/host-attachments/cli_self/u/${A}/om_1/a.png`).access).toBe('readOnly');
+    expect(accessForPath(p.rules, `${sd}/host-attachments/cli_self/u/${B}/om_2/b.png`).access).toBe('deny');
+    expect(accessForPath(p.rules, `${sd}/host-attachments/cli_self/om_3/c.png`).access).toBe('deny');
   });
 
   it('without attachmentsBucket the whole per-bot bucket stays readWrite (non-assistant behaviour unchanged)', () => {

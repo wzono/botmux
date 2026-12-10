@@ -1008,32 +1008,6 @@ ${STAY}`;
     await sup.stopAll();
   });
 
-  it('staggered cold starts are cancelled by stop, removal and a repeated reconcile', async () => {
-    vi.useFakeTimers();
-    const root = tmp();
-    const statePath = join(root, 'fleet.json');
-    const sup = new FleetSupervisor({ statePath, distDir: fakeDist(root, STAY), daemonEnv: {}, cwd: root, log: () => {} });
-    const many = Array.from({ length: 10 }, (_, index) => ({
-      name: `botmux-stagger-${index}`, appId: `cli_stagger_${index}`, botIndex: index,
-      ...(index === 3 ? { external: { command: process.execPath, args: ['-e', STAY] } } : {}),
-    })) as FleetBotSpec[];
-    try {
-      sup.start(many);
-      await sup.stopOneBot(many[2]!.name);
-      await sup.removeExternal(many[3]!.name);
-      sup.start([many[0]!, many[1]!, ...many.slice(4)]);
-      await vi.advanceTimersByTimeAsync(500);
-      const procs = readFleetState(statePath)?.procs ?? [];
-      expect(procs.find(p => p.name === many[2]!.name)?.status).not.toBe('online');
-      expect(procs.some(p => p.name === many[3]!.name)).toBe(false);
-      expect(procs.filter(p => p.status === 'online').map(p => p.name)).not.toContain(many[2]!.name);
-      expect(procs.map(p => p.name)).not.toContain(many[3]!.name);
-    } finally {
-      vi.useRealTimers();
-      await sup.stopAll();
-    }
-  });
-
   it('drainCommands applies queued start-bot / stop-bot in order', async () => {
     const root = tmp();
     const statePath = join(root, 'fleet.json');

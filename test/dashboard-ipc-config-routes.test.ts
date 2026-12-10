@@ -10,9 +10,16 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { setLarkAppId, setDecisionBoardService, startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
-import type { DecisionBoardService } from '../src/core/decision-board/service.js';
+import { DecisionBoardService } from '../src/core/decision-board/service.js';
 import { config } from '../src/config.js';
 import { codexCleanupArchiveEnabled } from '../src/services/codex-cleanup-archive.js';
+import { resolveAllowedUsersWithMap } from '../src/im/lark/client.js';
+import type { FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
+
+vi.mock('../src/im/lark/client.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
+  resolveAllowedUsersWithMap: vi.fn(),
+}));
 
 const APP_ID = 'cli_config_routes_test';
 
@@ -243,6 +250,122 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  describe.each([
+    { path: '/api/bot-feedback', chat: false },
+    { path: '/api/chat-feedback/oc_fixture', chat: true },
+  ])('reviewer checks on $path', ({ path, chat }) => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    const save = (feedback: FeedbackPolicyLayer) => put(path, JSON.stringify({ feedback: chat ? feedback : JSON.stringify(feedback) }));
+    const saved = () => {
+      const bot = persistedBot();
+      return chat ? (bot.chatFeedbackPolicies as Record<string, unknown>)?.oc_fixture : bot.feedback;
+    };
+
+    afterEach(() => resolve.mockReset());
+
+    it('returns both lookup outcomes on a successful save and only sends emails to contacts', async () => {
+      const reviewers = ['ou_direct', 'ok@example.test', 'missing@example.test', 'busy@example.test'];
+      resolve.mockImplementation(async () => {
+        expect(saved()).toMatchObject({ enabled: true, audience: 'reviewers', reviewers });
+        return {
+          resolved: ['ou_resolved'],
+          map: new Map([['ok@example.test', 'ou_resolved']]),
+          definitiveMisses: ['missing@example.test'],
+          entryStatus: new Map([['ok@example.test', 'resolved'], ['busy@example.test', 'transient']]),
+        };
+      });
+      const response = await save({ enabled: true, audience: 'reviewers', reviewers });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true, feedback: { reviewers },
+        reviewerWarnings: { unresolved: ['missing@example.test'], transient: ['busy@example.test'] },
+      });
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(APP_ID, reviewers.slice(1));
+    });
+
+    it('skips disabled policies and direct IDs and omits empty warnings', async () => {
+      for (const feedback of [
+        { enabled: false, audience: 'reviewers', reviewers: ['skip@example.test'] },
+        { enabled: true, audience: 'everyone', reviewers: [] },
+        { enabled: true, audience: 'reviewers', reviewers: ['ou_direct', 'on_direct'] },
+      ] as const) {
+        const response = await save({ ...feedback, reviewers: [...feedback.reviewers] });
+        expect(response.status).toBe(200);
+        expect(await response.json()).not.toHaveProperty('reviewerWarnings');
+      }
+      expect(resolve).not.toHaveBeenCalled();
+      resolve.mockResolvedValue({
+        resolved: ['ou_resolved'], map: new Map([['ok@example.test', 'ou_resolved']]),
+        definitiveMisses: [], entryStatus: new Map([['ok@example.test', 'resolved']]),
+      });
+      const response = await save({ enabled: true, audience: 'reviewers', reviewers: ['ok@example.test'] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).not.toHaveProperty('reviewerWarnings');
+    });
+
+    it('keeps the saved config on lookup failure and reports unverified email as transient', async () => {
+      resolve.mockRejectedValueOnce(new Error('directory unavailable'));
+      const feedback = { enabled: true, audience: 'reviewers', reviewers: ['on_direct', 'busy@example.test'] } as const;
+      const response = await save({ ...feedback, reviewers: [...feedback.reviewers] });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true, feedback, reviewerWarnings: { unresolved: [], transient: ['busy@example.test'] },
+      });
+      expect(saved()).toMatchObject(feedback);
+    });
+  });
+
+  it('checks a chat reviewer-only override using the inherited audience and enablement', async () => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    const botFeedback = { enabled: true, audience: 'reviewers', reviewers: ['base@example.test'] };
+    resolve.mockResolvedValueOnce({
+      resolved: ['ou_base'], map: new Map([['base@example.test', 'ou_base']]),
+      definitiveMisses: [], entryStatus: new Map([['base@example.test', 'resolved']]),
+    });
+    const botResponse = await put('/api/bot-feedback', JSON.stringify({ feedback: JSON.stringify(botFeedback) }));
+    expect(botResponse.status).toBe(200);
+    expect(await botResponse.json()).not.toHaveProperty('reviewerWarnings');
+    const path = '/api/chat-feedback/oc_fixture';
+    const save = (feedback: FeedbackPolicyLayer) => put(path, JSON.stringify({ feedback }));
+
+    // Unrelated partial edits continue to inherit the default reviewers.
+    const unrelated = await save({ allowReselect: true });
+    expect(unrelated.status).toBe(200);
+    expect(await unrelated.json()).not.toHaveProperty('reviewerWarnings');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(APP_ID, ['base@example.test']);
+
+    resolve.mockResolvedValueOnce({
+      resolved: [], map: new Map(), definitiveMisses: ['missing@example.test'],
+      entryStatus: new Map([['missing@example.test', 'definitive']]),
+    });
+    const feedback = { reviewers: ['missing@example.test', 'on_direct'] };
+    const chatResponse = await save(feedback);
+    expect(chatResponse.status).toBe(200);
+    expect(await chatResponse.json()).toEqual({
+      ok: true, feedback, reviewerWarnings: { unresolved: ['missing@example.test'], transient: [] },
+    });
+    expect(resolve).toHaveBeenLastCalledWith(APP_ID, ['missing@example.test']);
+    const effective = await fetch(`http://127.0.0.1:${handle!.port}/api/feedback-effective?chatId=oc_fixture`);
+    expect(await effective.json()).toMatchObject({ trace: { effective: { ...botFeedback, ...feedback } } });
+
+    const disabled = await save({ ...feedback, enabled: false });
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).not.toHaveProperty('reviewerWarnings');
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns a successful bot save when the advisory contact lookup times out', async () => {
+    const resolve = vi.mocked(resolveAllowedUsersWithMap);
+    resolve.mockImplementationOnce(() => new Promise(() => {}));
+    const feedback = { enabled: true, audience: 'reviewers', reviewers: ['slow@example.test'] };
+    const response = await put('/api/bot-feedback', JSON.stringify({ feedback: JSON.stringify(feedback) }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true, reviewerWarnings: { unresolved: [], transient: ['slow@example.test'] },
+    });
+    expect(persistedBot().feedback).toMatchObject(feedback);
+  });
+
   it('applies mention permission changes to the running bot and persists them for the next start', async () => {
     const live = getBot(APP_ID).config;
     const route = '/api/bot-grant-prefs';
@@ -318,22 +441,76 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(existsSync(traceDir)).toBe(true);
   });
 
-  it('triggers a task board card refresh after a successful steward config PUT', async () => {
-    const refresh = vi.fn();
-    setDecisionBoardService({ taskBoardCard: { refresh } } as unknown as DecisionBoardService);
+  it('persists board card settings and refreshes the existing card after a successful steward PUT', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const sendCard = vi.fn(async (_chatId: string, _cardJson: string) => 'om_task_board');
+    const updateCard = vi.fn(async (_messageId: string, _cardJson: string) => {});
+    const deliver = vi.fn(async () => ({ sessionId: 'unused' }));
+    const service = new DecisionBoardService({
+      dataDir: dir, larkAppId: () => APP_ID, steward: () => getBot(APP_ID).config.steward,
+      locale: () => 'zh', brand: () => 'feishu', dashboardOrigin: () => 'https://example.test',
+      ownerOpenId: () => 'ou_owner', ownerName: async () => 'Owner', timeZone: () => 'UTC',
+      batchAttachmentsDir: () => dir, banner: () => '', deliver, log: () => {},
+      cards: { sendCard, updateCard, isCardGone: () => false },
+    });
+    setDecisionBoardService(service);
     try {
-      const res = await put('/api/bot-steward', JSON.stringify({
-        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
-      }));
+      service.store().addItem(APP_ID, { title: 'Review pending', state: 'accept' }, 'session');
+      const steward = { enabled: true, chatId: 'oc_dm', taskBoardCard: true,
+        dispatchChatId: 'oc_dispatch', workerBot: 'cli_worker', guideMode: 'replace', guideText: 'Keep my rules',
+        autoJoinNewGroups: false, autoJoinSoloGroups: true, decisionCards: false, taskHints: true, vars: { custom: 'kept' } };
+      const save = (value: unknown) => put('/api/bot-steward', JSON.stringify({ steward: value }));
+      expect((await save(steward)).status).toBe(200);
+      await service.cardsIdle();
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      const classicCard = sendCard.mock.calls[0]![1];
+
+      const tableSteward = { ...steward, boardCard: {
+        layout: 'table', columns: ['task', 'status', 'done'], collapsedStates: [], sort: 'updatedAsc',
+        threadJumpMode: 'latest', showStats: false, showAll: false, headerTip: '请先验收', footerTip: '验收后标记完成',
+      } };
+      const res = await save(tableSteward);
       expect(res.status).toBe(200);
-      await expect(res.json()).resolves.toMatchObject({
-        ok: true,
-        steward: { enabled: true, chatId: 'oc_dm', taskBoardCard: true },
-      });
-      // 保存成功后立即对账一次卡片（关开关→停用、换会话→迁移），不等下一次账本变化。
-      expect(refresh).toHaveBeenCalledTimes(1);
+      await expect(res.json()).resolves.toEqual({ ok: true, steward: tableSteward });
+      expect(persistedBot().steward).toEqual(steward);
+      expect(persistedBot().stewardBoardCard).toEqual(tableSteward.boardCard);
+      expect(getBot(APP_ID).config.steward).toEqual(tableSteward);
+      expect(loadBotConfigs()[0]!.steward).toEqual(tableSteward);
+      await service.cardsIdle();
+      expect(updateCard).toHaveBeenCalledExactlyOnceWith('om_task_board', expect.stringContaining('请先验收'));
+      expect(deliver).not.toHaveBeenCalled();
+
+      const invalid = await save({ ...steward, boardCard: { columns: [] } });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ ok: false, error: expect.stringContaining('steward.boardCard.columns') });
+      expect(persistedBot().steward).toEqual(steward);
+      expect(persistedBot().stewardBoardCard).toEqual(tableSteward.boardCard);
+      expect(updateCard).toHaveBeenCalledTimes(1);
+
+      const toggledSteward = { ...tableSteward, closeHints: true };
+      expect((await save(toggledSteward)).status).toBe(200);
+      expect(persistedBot().steward).toEqual({ ...steward, closeHints: true });
+      expect(persistedBot().stewardBoardCard).toEqual(tableSteward.boardCard);
+      expect(loadBotConfigs()[0]!.steward).toEqual(toggledSteward);
+
+      for (const boardCard of [undefined, null, {}]) {
+        expect((await save(toggledSteward)).status).toBe(200);
+        await service.cardsIdle();
+        const reset = await save({ ...steward, closeHints: true, boardCard });
+        expect(reset.status).toBe(200);
+        expect(await reset.json()).toEqual({ ok: true, steward: { ...steward, closeHints: true } });
+        expect(persistedBot().steward).toEqual({ ...steward, closeHints: true });
+        expect(persistedBot()).not.toHaveProperty('stewardBoardCard');
+        expect(loadBotConfigs()[0]!.steward).toEqual({ ...steward, closeHints: true });
+        await service.cardsIdle();
+        expect(updateCard).toHaveBeenLastCalledWith('om_task_board', classicCard);
+        expect(sendCard).toHaveBeenCalledTimes(1);
+        expect(deliver).not.toHaveBeenCalled();
+      }
     } finally {
       setDecisionBoardService(null);
+      service.close();
+      now.mockRestore();
     }
   });
 

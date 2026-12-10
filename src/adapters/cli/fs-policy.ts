@@ -137,6 +137,9 @@ export interface FsPolicyContext {
   /** 个人助理模式：owner 的附件桶 `attachments/<appId>/u/<open_id>`，替代整 bot 的
    *  `attachments/<appId>` readWrite。缺省（非助理模式）仍授整个 bot 桶。 */
   attachmentsBucket?: string;
+  /** Host-written downloads, always read-only to the CLI. Assistant mode scopes
+   *  this to the owner's bucket; the default is the current bot's host bucket. */
+  hostAttachmentsBucket?: string;
   /** 个人助理模式开关。开了之后：① 不授整 bot 的 `session-stores/<appId>`（sessions.db
    *  里存着每个会话最近一条用户输入，不是纯元数据；CLI 走 daemon IPC 解析会话）；② 不给
    *  lark-cli 自己的 appsecret 密文 + 主密钥（拿到就能自己换 tenant token，绕过「bot 身份
@@ -279,6 +282,8 @@ export interface FsPolicyContext {
    *  whenever LARKSUITE_CLI_DATA_DIR is unset/relative — the common case — and still
    *  protective otherwise). Ignored on darwin. */
   larkCliLinuxStore?: string;
+  /** 默认 Linux 密钥库的物理路径，包含 ~/.local/share 等祖先的 symlink 偏移。 */
+  larkCliLinuxDefaultStore?: string;
   /** Mask host owner's bytedcli / ByteCloud / Meego credential stores (notably
    *  `~/.local/share/bytedcli/data`, which is otherwise exposed read-only via
    *  `commonHomeBaseline`'s `ro(~/.local/share)` on both Linux and macOS) when
@@ -289,6 +294,8 @@ export interface FsPolicyContext {
   /** Worker-resolved existing native paths whose realpath stays on an approved
    *  data-root alias. Pure policy tests may omit this to use lexical candidates. */
   hostBytedcliNativeReadOnlyPaths?: readonly string[];
+  /** Optional pure realpath resolver for canonicalizing userPaths grants in the policy layer. */
+  resolveRealPath?: (path: string) => string | undefined;
 }
 
 /** Normalize: require absolute, collapse `//` and `/./`, strip trailing slashes,
@@ -578,7 +585,8 @@ export class FsPolicyConfigError extends Error {
     | 'working-dir-is-authority'
     | 'working-dir-in-botmux-home'
     | 'working-dir-is-host-only'
-    | 'bots-config-in-carveout';
+    | 'bots-config-in-carveout'
+    | 'invalid-sandbox-home';
   constructor(kind: FsPolicyConfigError['kind'], message: string) {
     super(message);
     this.name = 'FsPolicyConfigError';
@@ -629,6 +637,51 @@ export function larkCliChildDataRoot(canonStore: string | null | undefined): str
   const base = s.slice(lastSlash + 1);
   if (base !== 'lark-cli') return null; // symlinked-leaf to a different name → degrade safely
   return s.slice(0, lastSlash) || '/';
+}
+
+/** 普通飞书会话可读本 bot 的密钥，也允许 wrapper 在宿主未指定数据根时选用已授权的目录。 */
+export function allowsLarkCliOwnKeys(ctx: Pick<FsPolicyContext, 'larkTransportEnabled' | 'withholdSendCredential' | 'assistantMode'>): boolean {
+  return ctx.larkTransportEnabled !== false && ctx.withholdSendCredential !== true && ctx.assistantMode !== true;
+}
+
+/** 只决定子进程的环境变量。文件策略始终独立保护默认库和宿主选中的库。 */
+export function resolveSandboxLarkCliDataDirPin({
+  rawEnvDataDir, canonicalStore, sandboxHome, allowDefaultUnset,
+}: {
+  rawEnvDataDir: string | undefined;
+  canonicalStore: string | null | undefined;
+  sandboxHome: string;
+  allowDefaultUnset: boolean;
+}): { mode: 'set'; path: string } | { mode: 'unset'; reason: 'default-unset' | 'non-lark-cli-leaf' } {
+  const normalizedHome = normalizeFsPath(sandboxHome);
+  const defaultDataRoot = normalizedHome ? `${normalizedHome === '/' ? '' : normalizedHome}/.local/share` : null;
+  const root = larkCliChildDataRoot(canonicalStore);
+  if (root === null) {
+    if (!allowDefaultUnset) {
+      if (defaultDataRoot === null) {
+        throw new FsPolicyConfigError(
+          'invalid-sandbox-home',
+          `restricted session cannot pin lark-cli data dir: invalid sandboxHome ${JSON.stringify(sandboxHome)}`,
+        );
+      }
+      return { mode: 'set', path: defaultDataRoot };
+    }
+    return { mode: 'unset', reason: 'non-lark-cli-leaf' };
+  }
+  const rawUnset = rawEnvDataDir === undefined || rawEnvDataDir === '';
+  if (allowDefaultUnset && rawUnset && defaultDataRoot !== null && root === defaultDataRoot) {
+    return { mode: 'unset', reason: 'default-unset' };
+  }
+  return { mode: 'set', path: root };
+}
+
+/** 同时覆盖默认库的字面路径、物理目标和宿主选中的库。 */
+function linuxLarkCliStores(ctx: Pick<FsPolicyContext, 'homeDir' | 'larkCliLinuxStore' | 'larkCliLinuxDefaultStore'>): Set<string> {
+  return new Set([
+    larkCliLinuxStorePath(ctx.homeDir),
+    larkCliLinuxStorePath(ctx.homeDir, ctx.larkCliLinuxDefaultStore),
+    larkCliLinuxStorePath(ctx.homeDir, ctx.larkCliLinuxStore),
+  ].filter((path): path is string => path !== null));
 }
 
 /**
@@ -831,14 +884,8 @@ export function existingHostBytedcliNativeReadOnlyPaths(
  * and the policy silently anchors the DEFAULT store while lark-cli (which Cleans)
  * opens the real one → the real store stays exposed.
  *
- * The worker passes `process.env.LARKSUITE_CLI_DATA_DIR` + the (lexical) home, then
- * nearest-existing-ancestor `canonical()`s the result (a full-path realpath would
- * throw on the nonexistent leaf), and hands it to buildFsPolicy as `larkCliLinuxStore`.
- * This is the AUTHORITATIVE value the in-sandbox lark-cli reads: bwrap has NO
- * `--clearenv`, so the sandboxed child INHERITS `LARKSUITE_CLI_DATA_DIR` from the
- * worker's process env (redactChildEnv doesn't strip it), and the sandbox pins the
- * child's value to the SAME cleaned resolution (`--setenv`/`--unsetenv` in sandbox.ts)
- * so policy == CLI by construction.
+ * worker 对默认库和宿主指定库分别解析最近的物理祖先，再交给文件策略。
+ * 子进程是否需要固定数据根由 resolveSandboxLarkCliDataDirPin 决定。
  */
 export function resolveLarkCliLinuxStoreDir(rawDataDir: string | undefined, homeDir: string): string {
   const cleaned = rawDataDir ? cleanPosixAbsPath(rawDataDir) : null;
@@ -877,6 +924,7 @@ export function computeNoTransportAuthorityRoots(input: {
   defaultBotmuxHome?: string;
   loadedBotsConfigPath?: string;
   larkCliLinuxStore?: string;
+  larkCliLinuxDefaultStore?: string;
 }): string[] {
   const roots = [...new Set([
     input.botmuxHome,
@@ -893,10 +941,7 @@ export function computeNoTransportAuthorityRoots(input: {
     // adds an authority root that would change darwin behavior (e.g. a no-transport
     // workingDir=~/.local/share/lark-cli would newly fail `working-dir-is-authority`). So
     // gate strictly on platform to keep darwin byte-identical to pre-refactor.
-    ...(input.platform === 'linux' ? [
-      `${input.homeDir}/.local/share/lark-cli`,
-      ...(() => { const s = larkCliLinuxStorePath(input.homeDir, input.larkCliLinuxStore); return s ? [s] : []; })(),
-    ] : []),
+    ...(input.platform === 'linux' ? linuxLarkCliStores(input) : []),
   ])].map(normalizeFsPath).filter((r): r is string => !!r);
   const cfg = input.loadedBotsConfigPath ? normalizeFsPath(input.loadedBotsConfigPath) : null;
   if (cfg && !roots.some(root => coversPath(root, cfg))) {
@@ -917,6 +962,26 @@ export function computeNoTransportAuthorityRoots(input: {
  * Pure — the worker canonicalizes and existence-filters all ctx paths first.
  */
 export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
+  const canonicalizeUserPaths = (paths: readonly string[] | undefined, keepOriginal = false): string[] | undefined => {
+    if (!paths) return undefined;
+    if (!ctx.resolveRealPath) return [...paths];
+    const out: string[] = [];
+    for (const p of paths) {
+      const normalized = normalizeFsPath(p);
+      if (!normalized) { out.push(p); continue; }
+      const resolved = ctx.resolveRealPath(normalized);
+      const canonical = resolved ? normalizeFsPath(resolved) : null;
+      if (keepOriginal) out.push(p);
+      if (canonical && (!keepOriginal || canonical !== normalized)) out.push(canonical);
+      else if (!keepOriginal) out.push(p);
+    }
+    return out;
+  };
+  const resolvedUserPaths = ctx.userPaths ? {
+    readWrite: canonicalizeUserPaths(ctx.userPaths.readWrite),
+    readOnly: canonicalizeUserPaths(ctx.userPaths.readOnly),
+    deny: canonicalizeUserPaths(ctx.userPaths.deny, true),
+  } : undefined;
   const candidates: FsRule[] = [];
   // A strict trusted installation cannot be developed in-place. Its non-code
   // secrets stay host-only even when cwd lies inside it; deeper grants cannot
@@ -935,7 +1000,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...(defaultHomeNorm ? [defaultHomeNorm === '/' ? '/data' : `${defaultHomeNorm}/data`] : []),
   ].filter((p): p is string => p !== null))];
   const hostOnlyRoots = [...new Set([
-    ...hostOnlyDataDirs.flatMap(dir => [`${dir}/link-refs`, `${dir}/session-turns`, `${dir}/bytedcli-strict`]),
+    ...hostOnlyDataDirs.flatMap(dir => [
+      `${dir}/link-refs`, `${dir}/session-turns`, `${dir}/bytedcli-strict`, `${dir}/lark-document-delivery-v1`,
+    ]),
     ...(ctx.hostOnlyDenyPaths ?? []),
     ...(ctx.protectedDenyPaths ?? []),
     ...strictInstallMasks,
@@ -986,6 +1053,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     defaultBotmuxHome: ctx.defaultBotmuxHome,
     loadedBotsConfigPath: ctx.loadedBotsConfigPath,
     larkCliLinuxStore: ctx.larkCliLinuxStore,
+    larkCliLinuxDefaultStore: ctx.larkCliLinuxDefaultStore,
   });
   // A path is authority-restricted when SOME authority root covers it — EXCEPT the
   // bot's own BOT_HOME carve-out (legitimately re-allowed deeper, minus send-cred).
@@ -1149,7 +1217,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
       (paths ?? []).map(normalizeFsPath).some((d) => !!d && coversPath(d, p));
     if (covered([
       ...baseline.filter(r => r.access === 'deny').map(r => r.path),
-      ...(ctx.userPaths?.deny ?? []),
+      ...(resolvedUserPaths?.deny ?? []),
       ...(ctx.mandatoryDenyPaths ?? []),
     ])) return null;
     // Regex denies: Seatbelt emits them after every path allow (deny wins there),
@@ -1167,7 +1235,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     for (const rx of ctx.mandatoryDenyRegexes ?? []) {
       try { if (new RegExp(rx).test(p)) return null; } catch { /* unusable regex: not a grant decision */ }
     }
-    if (covered([...(ctx.userPaths?.readOnly ?? []), ...(ctx.mandatoryReadOnlyPaths ?? [])])) return 'readOnly';
+    if (covered([...(resolvedUserPaths?.readOnly ?? []), ...(ctx.mandatoryReadOnlyPaths ?? [])])) return 'readOnly';
     return 'readWrite';
   };
   const roleLibGrant = larkTransport && ctx.roleLibrarySubtree ? roleLibAccess(ctx.roleLibrarySubtree) : null;
@@ -1217,6 +1285,12 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // host's validation and its open/rename — a cross-process race no path-based
   // check can close — and a read-only bucket removes that class outright.
   push([ctx.attachmentsBucket ?? `${ctx.sessionDataDir}/attachments/${ctx.currentAppId}`], ctx.withholdSendCredential ? 'readOnly' : 'readWrite', 'internal');
+  // Host downloads live outside that writable tree and are always read-only.
+  // A separate bind/rule also works on macOS: the CLI cannot rename or replace
+  // this host-only source through the shared attachments mount.
+  const hostAttachmentsBucket = normalizeFsPath(ctx.hostAttachmentsBucket ?? `${ctx.sessionDataDir}/host-attachments/${ctx.currentAppId}`);
+  if (!hostAttachmentsBucket) throw new Error('invalid host attachments bucket');
+  push([hostAttachmentsBucket], 'readOnly', 'mandatory');
   if (ctx.protectedResults === true) {
     // bwrap needs a real directory bind; Seatbelt additionally receives the
     // finalReadOnlyPaths rule below. The directory contains metadata only and
@@ -1356,7 +1430,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // 密钥库密封条件：显式 withhold（#3649）或助理模式。生产链路上助理模式隐含
   // withhold（worker 传 withholdSendCredential=true），但 buildFsPolicy 是纯函数、
   // 两个入参独立，assistantMode 单独为 true 时也必须 deny（不依赖调用方传对 withhold）。
-  const sealLarkKeyStore = ctx.withholdSendCredential === true || ctx.assistantMode === true;
+  const sealLarkKeyStore = !allowsLarkCliOwnKeys(ctx);
   if (ctx.platform === 'darwin' && (larkTransport || ctx.withholdSendCredential || ctx.assistantMode)) {
     const larkStore = `${ctx.homeDir}/Library/Application Support/lark-cli`;
     if (sealLarkKeyStore) {
@@ -1395,12 +1469,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // `mandatory` (not `baseline` like darwin's): see the rank-collision note in the loop.
   // No-transport denies both stores wholesale via authorityRoots and gets NO carve-out.
   if (ctx.platform === 'linux' && (larkTransport || ctx.withholdSendCredential || ctx.assistantMode)) {
-    const stores = new Set<string>();
-    const resolved = larkCliLinuxStorePath(ctx.homeDir, ctx.larkCliLinuxStore);
-    if (resolved) stores.add(resolved);
-    const dflt = normalizeFsPath(`${ctx.homeDir}/.local/share/lark-cli`);
-    if (dflt) stores.add(dflt);
-    for (const larkStore of stores) {
+    for (const larkStore of linuxLarkCliStores(ctx)) {
       // `mandatory` (not `baseline`): if a deployment wires the store onto BOT_HOME
       // itself (store === botHome — e.g. appId 'lark-cli' + LARKSUITE_CLI_DATA_DIR=<botmuxHome>/bots),
       // the internal BOT_HOME readWrite grant lands on the SAME path and would otherwise
@@ -1447,9 +1516,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
   // FAIL-CLOSED against the authority roots for a no-transport turn (a hostile
   // `sandboxPaths.readWrite ~/.lark-cli-bots/<self>` must not re-open the deny).
   // User DENY entries are always kept (they only tighten).
-  push(dropAuthority(ctx.userPaths?.readWrite), 'readWrite', 'user');
-  push(dropAuthority(ctx.userPaths?.readOnly), 'readOnly', 'user');
-  push(ctx.userPaths?.deny, 'deny', 'user');
+  push(dropAuthority(resolvedUserPaths?.readWrite), 'readWrite', 'user');
+  push(dropAuthority(resolvedUserPaths?.readOnly), 'readOnly', 'user');
+  push(resolvedUserPaths?.deny, 'deny', 'user');
   push(ctx.mandatoryDenyPaths, 'deny', 'mandatory');
   // Botmux-root ceiling for transport sessions (see botmuxRoots above). The
   // loaded bots config is denied by exact path too: BOTS_CONFIG may point
@@ -1588,7 +1657,7 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     ...authorityRoots,
     ...narrowedBotmuxDenies,
     ...(ctx.mandatoryDenyPaths ?? []),
-    ...(ctx.userPaths?.deny ?? []),
+    ...(resolvedUserPaths?.deny ?? []),
     ...(ctx.protectedDenyPaths ?? []),
     ...(ctx.botmuxInstallRootMaskPaths ?? []),
   ].map(normalizeFsPath).filter((p): p is string => !!p);
@@ -1596,7 +1665,8 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     !nativeForbiddenRoots.some(root => coversPath(root, path)));
   const nativeHostBytedcliPathSet = new Set(effectiveNativeHostBytedcliPaths);
   const rules = mergeFsRules(candidates.map(rule => rule.access === 'readWrite'
-    && (readonlyCeilings.some(root => coversPath(root, rule.path))
+    && (coversPath(hostAttachmentsBucket, rule.path)
+      || readonlyCeilings.some(root => coversPath(root, rule.path))
       || protectedAncestors.some(root => coversPath(rule.path, root)))
     ? { ...rule, access: 'readOnly' as const } : rule)).filter(rule =>
     rule.access === 'deny'
@@ -1895,6 +1965,31 @@ export function relocateSymlinkedBaselineRules(
   return { rules: out, symlinks, ...(withheld.length ? { withheld } : {}) };
 }
 
+export function canonicalizeUserAllowRules(
+  rules: readonly FsRule[],
+  realpath: (path: string) => string | undefined,
+): FsRule[] {
+  let changed = false;
+  const out: FsRule[] = [];
+  for (const rule of rules) {
+    if (rule.source !== 'user' || rule.access === 'deny') {
+      out.push(rule);
+      continue;
+    }
+    const target = realpath(rule.path);
+    const canonical = target ? normalizeFsPath(target) : null;
+    if (!canonical || canonical === rule.path) {
+      out.push(rule);
+      continue;
+    }
+    changed = true;
+    const eff = accessForPath(rules, canonical);
+    if (eff.access === 'deny' && eff.rule?.source === 'mandatory') continue;
+    out.push({ ...rule, path: canonical });
+  }
+  return changed ? mergeFsRules(out) : [...rules];
+}
+
 export interface CompileBwrapOpts {
   /** Private directory views for missing strict masks. The worker enumerates
    * existing children, without reading file contents; no host mountpoint is
@@ -2076,6 +2171,10 @@ export function compileToBwrap(policy: FsPolicy, opts: CompileBwrapOpts): BwrapC
   unshares.push('--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try');
   a.push(...unshares);
   if (!policy.net) a.push('--unshare-net');
+  // Namespace-root must not remount a read-only attachment bind writable.
+  // Apply the same capability seal to every direct sandbox, not only network
+  // policy sessions: without it CAP_SYS_ADMIN permits mount remounts.
+  a.push('--cap-drop', 'ALL', '--disable-userns');
   a.push('--die-with-parent', '--new-session', '--chdir', opts.chdir);
   return { args: a, emptyFiles, maskMounts };
 }

@@ -106,6 +106,7 @@ export interface ObserveTask {
   at?: number;
   busySinceAt?: number;
   summary?: string;
+  background?: number;
   remaining?: number;
 }
 
@@ -146,6 +147,9 @@ export interface ObserveSession {
   turn: ObserveTurn;
   phase: ObservePhase;
   queued: ObserveQueued;
+  /** True while a live worker owns input its CLI has not accepted yet. This is
+   * orthogonal to `queued`, which retains its parked-session/liveness meaning. */
+  inputPending?: boolean;
   /** True only while an active/dormant session holds an unsettled durable
    *  queued-activation journal awaiting adapter submission ACK. Omitted when
    *  inactive, closed, or probe failed. */
@@ -275,7 +279,12 @@ export function observeTaskFromRow(row: RawSessionRow, now: number): ObserveTask
     case 'working':
       return { kind: status.kind, ...(status.since !== undefined ? { busySinceAt: status.since } : {}) };
     case 'delivered':
-      return { kind: status.kind, at: status.at, ...(status.summary ? { summary: status.summary } : {}) };
+      return {
+        kind: status.kind,
+        at: status.at,
+        ...(status.summary ? { summary: status.summary } : {}),
+        ...(status.background !== undefined ? { background: status.background } : {}),
+      };
     case 'unfinished':
       return { kind: status.kind, remaining: status.remaining };
     case 'closed':
@@ -395,6 +404,7 @@ export function normalizeSessionRow(
   };
 
   if (hasRuntimeFacts && closed !== true) {
+    if (row.inputPending === true) observe.inputPending = true;
     if (row.queuedActivationPending === true) observe.queuedActivationPending = true;
     if (typeof row.queuedActivationTailCount === 'number'
       && Number.isInteger(row.queuedActivationTailCount)
@@ -483,9 +493,11 @@ export interface RawSessionRow {
   adoptCliPid?: unknown;
   adopt?: unknown;
   queued?: unknown;
+  inputPending?: unknown;
   queuedActivationPending?: unknown;
   queuedActivationTailCount?: unknown;
   backgroundTaskCount?: unknown;
+  backgroundOnly?: unknown;
   pendingRepo?: unknown;
   tuiPromptActive?: unknown;
   agentAttention?: unknown;

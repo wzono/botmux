@@ -22,7 +22,13 @@ import { type Brand, chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js
 import { getSessionUsageWithContext, type SessionTokenUsage } from './cost-calculator.js';
 import { buildContextUsage } from './session-context-usage.js';
 import { sanitizeSessionUsageCredits } from './dashboard-usage-patch.js';
-import { mergeQoderLiveUsageWithRowUsage } from '../services/qoder-live-notifications.js';
+import { mergeAtomcodeLiveUsageWithRowUsage } from '../services/atomcode-live-notifications.js';
+import {
+  boundQoderAvailableCommands,
+  mergeQoderLiveUsageWithRowUsage,
+  sanitizeQoderRuntimeMode,
+  type QoderAvailableCommandSummary,
+} from '../services/qoder-live-notifications.js';
 import type { ObserveContext } from '../services/session-observe.js';
 import { readStatuslineSnapshot } from '../services/statusline-snapshot.js';
 import { config } from '../config.js';
@@ -41,7 +47,8 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 import { listPendingAsks } from './ask-broker.js';
-import { isHookPermissionAsk } from './ask-hook/types.js';
+import { isPermissionApprovalAsk } from './ask-hook/types.js';
+import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 
 export interface SessionRow extends SessionMessagePreview {
   waiting?: SessionWaiting | null;
@@ -83,6 +90,10 @@ export interface SessionRow extends SessionMessagePreview {
    * sessions expose a basename-derived legacy identity. */
   runtimeId?: string;
   runtimeDisplayName?: string;
+  /** Live permission/execution mode reported by the executor (e.g. Qoder ACP `currentModeId`). */
+  runtimeMode?: string;
+  /** Live CLI-native ACP slash commands advertised by Qoder CLI (`available_commands_update`). */
+  qoderAvailableCommands?: QoderAvailableCommandSummary[];
   entryAgent?: NonNullable<Session['cliLaunchSnapshot']>['entryAgent'];
   entryAgentHit?: Session['entryAgentHit'];
   status: StreamStatus | 'closed' | 'dormant';
@@ -148,6 +159,9 @@ export interface SessionRow extends SessionMessagePreview {
   /** Dashboard「创建会话」入待办池：会话已建但 CLI 未起（parked），等激活才开跑。
    *  前端据此在卡片上显示「待开始 / 开始」入口、并把卡片钉在待办池列。 */
   queued?: boolean;
+  /** The live worker owns input that its CLI has not accepted yet (for example,
+   * behind native /rename). Unlike `queued`, this never means parked/not-running. */
+  inputPending?: boolean;
   executionCapacity?: Session['executionCapacity'];
   /** Live or dormant row waiting for its opening / promoted-tail submission ACK
    *  to clear the durable queued-activation gate. Omitted once settled. */
@@ -174,6 +188,10 @@ export interface SessionRow extends SessionMessagePreview {
   turnDeliveryBlocks?: Session['turnDeliveryBlocks'];
   /** Main turn ended but this many background tasks are still running (live rows only). */
   backgroundTaskCount?: number;
+  /** True only when the live busy status is held solely by background tasks after
+   *  the latest managed turn completed, with no newer managed turn or direct/wake
+   *  live-work episode open. */
+  backgroundOnly?: boolean;
   /** True only while a live busy turn is proven to be a silent scheduled run
    *  (no newer non-silent turn has opened on this session). */
   activeTurnSilentSchedule?: boolean;
@@ -417,6 +435,20 @@ function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runti
   return {};
 }
 
+function qoderLiveMetadataFields(
+  ds: DaemonSession,
+): Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> {
+  if (ds.session.cliId && ds.session.cliId !== 'qodercli') return {};
+  const out: Pick<SessionRow, 'runtimeMode' | 'qoderAvailableCommands'> = {};
+  const mode = sanitizeQoderRuntimeMode(ds.activeRuntimeMode);
+  if (mode !== undefined) out.runtimeMode = mode;
+  if (Array.isArray(ds.qoderAvailableCommands)) {
+    const bounded = boundQoderAvailableCommands(ds.qoderAvailableCommands);
+    if (bounded !== undefined) out.qoderAvailableCommands = bounded;
+  }
+  return out;
+}
+
 function modelPinField(s: Session, ds?: DaemonSession): Pick<SessionRow, 'modelPin'> {
   if (!s.modelPin) return {};
   let cfg: { cliId?: string } | undefined;
@@ -474,6 +506,9 @@ function maybeSessionRowUsage(
   if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
     return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
   }
+  if (ds?.atomcodeLiveUsage && (!s.cliId || s.cliId === 'atomcode')) {
+    return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, s.cliSessionId);
+  }
   return base;
 }
 
@@ -509,6 +544,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
     entryAgentHit: ds.session.entryAgentHit,
     ...sessionRuntimeFields(ds.session),
+    ...qoderLiveMetadataFields(ds),
     ...modelPinField(ds.session, ds),
     // 待办池(queued)会话 CLI 没起，不该算「忙」——报 'idle' 免得 overview 的忙碌
     // 计数/小圆点把它当在跑。看板列由 deriveKanbanColumn 按手动 backlog 定，不受此影响。
@@ -562,11 +598,12 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(topicId ? { threadId: topicId } : {}),
     pendingRepo: !!ds.pendingRepo,
     queued: !!ds.session.queued,
+    ...(hasReportedCliInputBacklog(ds) ? { inputPending: true as const } : {}),
     executionCapacity: ds.session.executionCapacity,
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
     permissionPromptActive: listPendingAsks().some(ask =>
-      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isHookPermissionAsk(ask)),
+      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isPermissionApprovalAsk(ask)),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -578,6 +615,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
     ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
+    ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
     ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
     ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),

@@ -587,7 +587,7 @@ describe('summarizeUserText', () => {
     expect(summarizeUserText(bare)).toBe('继续看一下这个 PR');
   });
 
-  it('bare 续轮追加的自适应回复规则不进人工预览', () => {
+  it('bare 续轮追加的回复风格规则不进人工预览', () => {
     const bare = '继续看一下这个 PR\n\n<botmux_response_style>内部回复结构规则</botmux_response_style>';
     expect(summarizeUserText(bare)).toBe('继续看一下这个 PR');
   });

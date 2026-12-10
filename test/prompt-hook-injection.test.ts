@@ -123,7 +123,10 @@ import { plannedOpeningBackendType } from '../src/core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../src/core/prompt-hook-replay.js';
 import { DEFAULT_CLAUDE_DATA_DIR, sanitizeClaudeInput } from '../src/adapters/cli/claude-code.js';
 import { claimPromptContext, claimPromptContextAmongTurns, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
+import { setResponseStyle, invalidateCustomizationCache } from '../src/services/customization-store.js';
 import { t } from '../src/i18n/index.js';
+
+const RESPONSE_STYLE_CONTRACT = 'Lead with the result. Number only multi-step work.';
 
 const SESSION_ID = 'hook-session-789';
 const LARK_APP_ID = 'app_test';
@@ -217,6 +220,25 @@ describe('buildFollowUpCliInput — hook 注入模式', () => {
     // hook 模式用描述式文案（命令式原文只出现在 inline 路径）
     expect(envelope).toContain('本会话通过 botmux 桥接飞书');
     expect(envelope).not.toContain('至少 botmux send 回应一次');
+  });
+
+  it('response-style 契约在续轮 hook 模式进 sidecar envelope，不进 PTY 文本', () => {
+    setResponseStyle('en', RESPONSE_STYLE_CONTRACT);
+    invalidateCustomizationCache();
+    try {
+      const result = buildFollowUpCliInput('风格追问', SESSION_ID, followUpOpts({
+        locale: 'en',
+        whiteboardId: undefined,
+      }));
+      expect(result.content).toBe('风格追问');
+      expect(result.content).not.toContain('botmux_response_style');
+      expect(result.hookEnvelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+      const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
+      expect(envelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+    } finally {
+      setResponseStyle('en', null);
+      invalidateCustomizationCache();
+    }
   });
 
   it('keeps the attention-negative reminder in PTY text when the channel is unsupported', () => {
@@ -802,6 +824,32 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(envelope).toContain('<available_bots');
   });
 
+  it('response-style 契约在首轮 hook 模式进 sidecar envelope，PTY 文本不含该块', () => {
+    setResponseStyle('en', RESPONSE_STYLE_CONTRACT);
+    invalidateCustomizationCache();
+    try {
+      const result = buildNewTopicCliInput(
+        '首轮风格追问', SESSION_ID, 'claude-code', undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'en',
+        { openId: 'ou_sender', type: 'user' as const, name: 'Sender' },
+        openingOpts(),
+      );
+      expect(result.content).toBe('首轮风格追问');
+      expect(result.content).not.toContain('botmux_response_style');
+      expect(result.hookEnvelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+      const envelope = claimByPrompt(SESSION_ID, TURN_ID, result.content);
+      expect(envelope).toContain(`<botmux_response_style>${RESPONSE_STYLE_CONTRACT}</botmux_response_style>`);
+    } finally {
+      setResponseStyle('en', null);
+      invalidateCustomizationCache();
+    }
+  });
+
   it('缺 turnId：回退 inline（有 user_message 外壳，无 sidecar）', () => {
     const result = buildNewTopicCliInput(
       '帮我修个 bug', SESSION_ID, 'claude-code', undefined,
@@ -832,10 +880,8 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toContain('<sender ');
   });
 
-  it('无 whiteboard/sender/mentions/availableBots 时：全局回复规则进入 sidecar，PTY 只留正文并保留 trustedCaller', () => {
+  it('无 whiteboard/sender/mentions/availableBots（envelope 为空）且有 turnId：去 <user_message> 外壳、不写 sidecar、保留 trustedCaller', () => {
     const trustedCaller = { openId: 'ou_sched', isBot: false };
-    // 全局回复规则本身是稳定的 Botmux-owned envelope；即使没有其它 envelope，
-    // hook 模式仍写 sidecar，让 PTY 文本从用户正文开始，避免提交指纹共享规则前缀。
     const result = buildNewTopicCliInput(
       '帮我修个 bug', SESSION_ID, 'claude-code', undefined,
       undefined, undefined, undefined, undefined,
@@ -847,7 +893,7 @@ describe('buildNewTopicCliInput — hook 注入模式（opening）', () => {
     expect(result.content).toBe('帮我修个 bug');
     expect(result.content).not.toContain('<user_message>');
     expect(result.trustedCaller).toEqual(trustedCaller);
-    expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toContain('<botmux_response_style>');
+    expect(claimByPrompt(SESSION_ID, TURN_ID, result.content)).toBeUndefined();
   });
 
   it('opening envelope 超过 8000 字符上限：无损回退 inline', () => {
