@@ -46,6 +46,7 @@ import {
 import type { TopicSummary } from '../src/services/topic-search/query.js';
 import * as topicQuery from '../src/services/topic-search/query.js';
 import * as topicSources from '../src/services/topic-search/sources.js';
+import * as builtins from '../src/skills/effective-builtins.js';
 import type { Session } from '../src/types.js';
 import { buildFollowUpCliInput, buildNewTopicCliInput } from '../src/core/session-manager.js';
 import { claimPromptContext, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
@@ -196,6 +197,26 @@ describe('related topic hint assembly', () => {
 describe('related topic prompt integration', () => {
   const openingArgs = (relatedTopics: string, mentions: Array<{ name: string; openId: string }> = []) => ({
     relatedTopics, mentions, larkAppId: 'app_test', turnId: TURN_ID, sessionBackendType: 'pty' as const,
+  });
+
+  it.each(['opening', 'follow-up'] as const)('preserves related topics when the %s hook has a response style', (turn) => {
+    const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) => summary(`om_${i}`, `s_${i}`)));
+    const style = vi.spyOn(builtins, 'resolveResponseStyleContract');
+    function envelope(contract: string, id: string) {
+      style.mockReturnValue(contract);
+      const sessionId = `budget-${turn}-${id}`;
+      const opts = openingArgs(related);
+      const result = turn === 'opening'
+        ? buildNewTopicCliInput('work', sessionId, 'claude-code', undefined, undefined, undefined,
+          undefined, undefined, undefined, 'en', undefined, opts)
+        : buildFollowUpCliInput('work', sessionId, { ...opts, cliId: 'claude-code', locale: 'en' });
+      expect(result.content).toBe('work');
+      return claimPromptContext(sessionId, TURN_ID, fingerprintPromptText('work'), prefixOf('work'));
+    }
+    const baseline = envelope('', 'baseline');
+    expect(baseline).toContain(related);
+    expect(envelope('x'.repeat(7800), 'oversize')).toBe(baseline);
+    expect(envelope('Brief replies', 'short')).toBe(`${baseline}\n\n<botmux_response_style>Brief replies</botmux_response_style>`);
   });
 
   it('shrinks or omits related topics before a 7600+ character core envelope without inline fallback', () => {

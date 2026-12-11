@@ -2550,12 +2550,21 @@ const HOOK_ENVELOPE_MAX_CHARS = 8000;
 
 function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
   const selected = blocks.filter(block => keys.has(block.key));
-  const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
+  const fixed = selected
+    .filter(block => block.key !== 'relatedTopics' && block.key !== 'responseStyle')
+    .map(block => block.text)
+    .join('\n\n');
   const related = selected.find(block => block.key === 'relatedTopics')?.text;
-  if (!related) return core;
-  const available = HOOK_ENVELOPE_MAX_CHARS - core.length - (core ? 2 : 0);
-  const fitted = fitRelatedTopicsHintToBudget(related, available);
-  return fitted ? [core, fitted].filter(Boolean).join('\n\n') : core;
+  const relatedBudget = HOOK_ENVELOPE_MAX_CHARS - fixed.length - (fixed ? 2 : 0);
+  const fittedRelated = related ? fitRelatedTopicsHintToBudget(related, relatedBudget) : '';
+  const upstream = [fixed, fittedRelated].filter(Boolean).join('\n\n');
+  const style = selected.find(block => block.key === 'responseStyle')?.text;
+  // Related topics use the remaining budget before the optional response style.
+  // Keep the entire style block when it fits, including its separator,
+  // so an oversized style never truncates topics or forces inline transport.
+  return style && upstream.length + (upstream ? 2 : 0) + style.length <= HOOK_ENVELOPE_MAX_CHARS
+    ? [upstream, style].filter(Boolean).join('\n\n')
+    : upstream;
 }
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
