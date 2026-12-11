@@ -122,6 +122,7 @@
 | `cliConfigDir` | 仅 Claude Code：用 `CLAUDE_CONFIG_DIR=<目录>` 启动，设置、登录态和会话记录都来自这个目录。只影响新会话 |
 | `disableCliBypass` | 设为 `true` 时不自动追加 `--yolo`、`--dangerously-*` 这类免审批参数 |
 | `promptCache` | 仅 Claude Code：提示缓存的有效期和空闲保活，例如 `{"ttl":"1h","keepalive":{"enabled":true}}`。没写的字段沿用全局设置，默认关闭 |
+| `claudeCode` | 仅 Claude Code：可选的 MCP 隔离，例如 `{"isolation":{"strictMcpConfig":true,"allowedMcpServers":["my-server"]}}`。严格模式传 `--strict-mcp-config`，并用具名服务器加上 botmux 网关服务器组成 `--mcp-config` 白名单。具名服务器必须定义在 CLI 配置文件（`~/.claude.json` 或 `<cliConfigDir>/.claude.json`）顶层的用户级 `mcpServers` 中；项目/本地作用域的服务器（`claude mcp add` 的默认作用域）不会被读取，会导致启动失败。默认关闭 |
 | `providerRecovery` | 仅 Claude Code：模型服务暂时出错时自动续跑，例如 `{"enabled":true,"maxWaitMinutes":30}`。没写的字段沿用全局设置，默认关闭。说明见[全局设置：暂态故障自动续跑](/global-settings#provider-recovery) |
 | `skillInjection` | botmux 自带 skill 怎么交给 CLI：`prompt`（按会话注入）、`global`（装进 CLI 全局 skill 目录）、`off`。不填时跟随全局设置，全局默认是 `prompt`。见 [Skill](/skill-cli) |
 | `customPassthroughCommands` | 额外允许透传给 CLI 的斜杠命令，例如 `["/export"]`。会和 botmux 自己命令重名的项会被丢掉。用 `/list-slash-command` 看完整放行清单。见[斜杠命令](/slash-commands) |
@@ -373,6 +374,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | 字段 | 说明 |
 |------|------|
 | `backendType` | 会话后端：`tmux`（默认）、`zellij`（≥ 0.44）、`herdr`、`zmx`、`hc`（Linux / macOS，需显式选用并自备 herdr-core ≥ 0.1.19）、`pty`。tmux 这类持久后端在本机不可用时，会弹卡提示安装，不会悄悄降级成 pty。`pty` 只在显式指定时使用，daemon 重启后会话不保留。见 [tmux 后端](/tmux)、[ZMX 后端](/zmx)、[hc 后端](/hc) |
+| `herdrIdlePollMaxMs` | 仅 `herdr` 后端：画面不变时读屏间隔逐步翻倍的上限（毫秒），默认 5000，可填 500–120000，非法值忽略并沿用默认。新输出、发来新消息或状态变化时立即回到 500ms。同一台机器常驻会话很多时可调大（如 30000）减少 herdr 子进程；代价是会话空闲时自己冒出的输出最晚晚这么久才同步。接管（adopt）的外部窗格不受影响，固定 5000。对新会话生效 |
 | `launchShell` | 启动 CLI 用的 shell，覆盖 daemon 的 `$SHELL`。填 `zsh` / `bash` / `fish` / `sh` 或绝对路径。用在登录 shell 的 rc 文件里有 `exec zsh` 之类跳转、导致会话起不来（终端里出现 `parse error`）的情况。指定后，PATH、nvm 等要写在所选 shell 的 rc 文件里（fish 是 `~/.config/fish/config.fish`）。对 tmux / zellij / zmx / hc 的新会话生效 |
 | `lang` | 界面语言 `zh` / `en`；不填时看 `BOTMUX_LANG` / `LANG` 环境变量 |
 | `p2pMode` | 私聊模式：`chat`（默认，一个连续会话）、`thread`（每条私聊消息开一个独立会话）、`group`（每条私聊消息自动建一个专属会话群）。见[群聊模式](/group) |
@@ -595,8 +597,8 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
 | `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
-| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加「🧠 Advisor」按钮，点一下在会话里输入 `/advisor <claudeAdvisorButtonModel>`；Claude Code 回报设置成功后卡片显示「Advisor 已开启」。默认关闭。见[实时流式卡片](/cards#advisor-按钮) |
-| `claudeAdvisorButtonModel` | Advisor 按钮传给 `/advisor` 的模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
+| `claudeAdvisorButton` | 仅 Claude Code：实时卡上加 Advisor 下拉框（跟随默认 / 开 / 关），只对当前会话生效，不改 Claude Code 的全局设置；选完后原地重载会话（对话保留）。默认关闭。见[实时流式卡片](/cards#advisor-选项) |
+| `claudeAdvisorButtonModel` | 下拉框里「开」用的 Advisor 模型，比如 `fable`、`opus`、`sonnet` 或完整模型 id，默认 `opus` |
 | `pinStreamingCard` | `true` 时自动置顶当前的实时状态卡，默认关闭。置顶失败不影响其它功能。单个群可以用 `/card pin off` 关掉 |
 | `streamingCardAutoTitle` | 实时卡片标题优先显示手动重命名标题或 CLI 原生自动总结标题（Antigravity、Claude Code / Aiden / Seed / Relay〔暂不含 Genius〕与 Codex），并随 CLI 最新总结动态更新；默认关闭。标题生成前回退为本轮用户输入，只读本地元数据、不产生额外模型调用。Codex adopt / 外部历史会话没有可重放的原生标题事件时继续显示回退标题，不补采既有标题。可在 Dashboard 卡片行为区、`/botconfig set streamingCardAutoTitle on` 或 `botmux setup add/edit --streaming-card-auto-title true` 配置 |
 | `cotEnabled` | 默认开启：用飞书原生「思考过程」消息实时展示模型的思考和工具调用。单个群可用 `/cot off` 关掉 |

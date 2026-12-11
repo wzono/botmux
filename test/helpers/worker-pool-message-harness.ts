@@ -19,6 +19,8 @@ import {
   boundQoderAvailableCommands,
   sanitizeQoderRuntimeMode,
 } from '../../src/services/qoder-live-notifications.js';
+import { rememberHostedTurnSource } from '../../src/core/hosted-turn-provenance.js';
+import { sessionAnchorId } from '../../src/core/types.js';
 
 // Execute the pool's actual IPC branches without starting a daemon/fleet.
 // Compiled wrapper factories are cached by their generated clause code (see
@@ -37,6 +39,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // extracted clauses cannot see worker-pool's module imports, so wire the real
   // pure helper like the other src bindings below.
   if (!('resolveStaleWindowLaunchModel' in scope)) scope.resolveStaleWindowLaunchModel = resolveStaleWindowLaunchModel;
+  // The absorbed_reply background-delivery identity keys on the same anchor the
+  // worker received at init; sliced clauses cannot see worker-pool's import.
+  if (!('sessionAnchorId' in scope)) scope.sessionAnchorId = sessionAnchorId;
+  if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references
@@ -55,13 +61,16 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
-  // PR #4766 R4 narrowed the native_input_consumed clause's waiting refresh to
-  // the Dashboard-only publishWaitingPatch (the full streaming-card repaint
-  // stays in the real handler). Sliced clauses run under a raw `with(scope)`
-  // and cannot see this module-local declaration; reply-card fixtures do not
-  // model the waiting event bus, so an inert no-op keeps the receipt path
-  // executable. The real projection is covered by session-waiting /
+  // The native_input_consumed clause checks sessionWaiting(ds) to decide
+  // whether to run publishWaitingStateChange (when a live working-host
+  // previous_turn wait just cleared) or the Dashboard-only publishWaitingPatch.
+  // Sliced clauses run under a raw `with(scope)` and cannot see these
+  // module-local/imported declarations; reply-card fixtures do not model the
+  // waiting event bus, so inert no-ops keep the receipt path executable. The
+  // real projection and card repaint are covered by session-waiting /
   // background-wait-card tests against the full handler.
+  if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
+  if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
@@ -143,6 +152,21 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sanitizeQoderRuntimeMode' in scope)) scope.sanitizeQoderRuntimeMode = sanitizeQoderRuntimeMode;
   if (!('boundQoderAvailableCommands' in scope)) scope.boundQoderAvailableCommands = boundQoderAvailableCommands;
   if (!('clearQoderLiveMetadata' in scope)) scope.clearQoderLiveMetadata = loadWorkerPoolFunction('clearQoderLiveMetadata', scope);
+  // Hosted Edge M4's turn_terminal / origin-publication clauses call the
+  // daemon-memory turn provenance store. Sliced clauses run under `with(scope)`
+  // and cannot see worker-pool's module import; reply-card fixtures do not model
+  // hosted turn authority, so inert defaults keep terminal settlement executable
+  // (the production singleton is covered by hosted-turn-provenance tests).
+  if (!('hostedTurnProvenance' in scope)) {
+    scope.hostedTurnProvenance = {
+      bind: () => undefined,
+      bindForDispatch: () => undefined,
+      bindMessage: () => undefined,
+      boundSourceRefForTurn: () => undefined,
+      releaseTurn: () => false,
+    };
+  }
+  if (!('rememberHostedTurnSource' in scope)) scope.rememberHostedTurnSource = rememberHostedTurnSource;
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {

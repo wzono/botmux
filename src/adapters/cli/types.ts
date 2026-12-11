@@ -366,6 +366,10 @@ export interface CliAdapter {
     /** Claude Code only: prompt-cache lifetime written into the process-level
      *  `--settings` as `promptCacheTtl` (global ⊕ bot `promptCache`). */
     promptCacheTtl?: import('../../services/prompt-cache-policy.js').PromptCacheTtl;
+    /** Claude Code only: opt-in MCP isolation from the bot's `claudeCode`
+     *  block. When strict, the adapter emits `--strict-mcp-config` and an
+     *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
+    claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
      *  'send'. */
@@ -402,6 +406,9 @@ export interface CliAdapter {
     /** Qoder only: true when an inherited preference may be omitted on an
      * incompatible model; explicit topic pin effort must fail observably. */
     reasoningEffortOptional?: boolean;
+    /** Claude Code only: this session's live-card Advisor choice
+     *  (services/claude-advisor-session.ts). Other adapters ignore it. */
+    claudeAdvisor?: import('../../services/claude-advisor-session.js').ClaudeAdvisorLaunch;
     /** Codex App only: whether its runner may use the bare local
      * `codex debug models` catalogue when a missing-thread resume falls back to
      * a fresh thread/start. False for wrappers, Codex profiles and remote
@@ -1594,6 +1601,10 @@ export interface StructuredBridgeDrainContext {
   flushTrailingFinal?: boolean;
   /** Candidate observed by a quiet viewport probe (Antigravity only). */
   expectedTrailingFinal?: { uuid: string; offset: number };
+  /** Known CLI-native scheduled daemon task IDs restored from the durable
+   *  anchor store or observed earlier in this session, so a restarted worker
+   *  still recognizes their wakeups even after baselining to EOF. */
+  knownScheduledTaskIds?: ReadonlySet<string>;
   /** Number of turns the ATTRIBUTION QUEUE currently holds as started with no
    *  terminal yet, measured by the worker immediately before the drain.
    *  Drivers whose user and final records live in SEPARATE files (doubao:

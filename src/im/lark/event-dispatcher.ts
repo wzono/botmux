@@ -1,3 +1,4 @@
+import { extractInternalTaskProtocolText, isUnsupportedInternalTaskWire, type InternalTaskIngressHandler } from '../../services/internal-task-protocol.js';
 import { agentCommand } from './mention-entry-agent.js';
 import { ProtectedResultReadError, redactProtectedLarkEvent } from './protected-event.js';
 import { OwnerGroupFollowStore } from '../../services/owner-group-follow-store.js';
@@ -14,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { startLarkConnection, type LarkConnection } from './transport/connection.js';
 import {
   hostedIngressCardAckBudgetMs,
+  hostedIngressTurnSourceRef,
   markHostedIngressDuplicate,
   startHostedLarkConnection,
 } from './transport/hosted-connection.js';
@@ -22,7 +24,7 @@ import type { LarkClientAssertionConfig } from './client-assertion.js';
 import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -181,12 +183,20 @@ import { shouldPersistTriggeredMessage } from '../../services/durable-primary-tu
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
+import { isNativeTopicId } from '../../core/native-topic-id.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
   PrimaryRecoveryPacer,
 } from './primary-recovery-pacer.js';
-import { BOT_LOOP_WINDOW_MS, BotLoopBreaker, botLoopKey, resolveBotLoopLimit } from '../../services/bot-loop-breaker.js';
+import {
+  BOT_LOOP_WINDOW_MS,
+  BotLoopBreaker,
+  botLoopKey,
+  botLoopTopicKey,
+} from '../../services/bot-loop-breaker.js';
+import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
+import { readGlobalConfig } from '../../global-config.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
   try {
@@ -3002,11 +3012,15 @@ function decideSubstituteMessageRoute(
   return { kind: 'trigger', trigger: mention, chatMode };
 }
 
-async function resolveSubstituteMessageRoute(input: SubstituteMessageRouteInput): Promise<SubstituteMessageRoute> {
+async function resolveSubstituteMessageRoute(
+  input: SubstituteMessageRouteInput,
+  chatModeAttempt?: ChatModeEventAttempt,
+): Promise<SubstituteMessageRoute> {
   const route = decideSubstituteMessageRoute(input);
   if (route.kind !== 'needs-chat-mode') return route;
   // Re-run every gate on the config current after the live lookup.
-  const current = decideSubstituteMessageRoute(input, await getChatMode(input.larkAppId, input.message.chat_id));
+  const mode = await resolveEventChatMode(input.larkAppId, input.message.chat_id, chatModeAttempt);
+  const current = decideSubstituteMessageRoute(input, mode);
   return current.kind === 'needs-chat-mode' ? { kind: 'skip' } : current;
 }
 
@@ -4013,6 +4027,11 @@ export async function checkGroupMessageAccess(
 
 // ─── Event callbacks ─────────────────────────────────────────────────────
 
+function hostedRoutingTurnSource(): Pick<RoutingContext, 'turnSourceRef'> {
+  const turnSourceRef = hostedIngressTurnSourceRef();
+  return turnSourceRef ? { turnSourceRef } : {};
+}
+
 /** Routing context computed from the incoming message — describes the
  *  conversational unit (`scope`) and the addressing key (`anchor`) used
  *  throughout the rest of the system. The dispatcher computes this once
@@ -4032,6 +4051,8 @@ export interface RoutingContext {
    *  replace it with a daemon-owned synthetic anchor for a dedicated receiver
    *  session; the visible chatId/scope remain unchanged. */
   anchor: string;
+  /** Opaque daemon-memory reference captured from authenticated hosted delivery. */
+  turnSourceRef?: string;
   /** Daemon-only validated principal-lane registry key. Never derived from the
    * event and never used as a Lark destination. */
   runtimeRoutingAnchor?: string;
@@ -4041,6 +4062,9 @@ export interface RoutingContext {
   regularGroupTopLevel?: boolean;
   /** Chat-scope shared-topic reply target for this turn, if any. */
   replyRootId?: string;
+  /** Daemon-verified original root for a thin native-topic event without root_id.
+   *  Used for ask/session placement only; never inferred from messageId. */
+  recoveredThreadRootId?: string;
   /** Set when the turn folded into the group chat-scope session from a Lark
    *  thread whose root was deliberately NOT used as `replyRootId` (an
    *  after-the-fact topic). The reply stays flat, but the session must still be
@@ -5745,7 +5769,18 @@ export function markForwardFollowupsSessionsReady(larkAppId: string): void {
   if (barrier) barrier.resolve();
 }
 
+export interface RootlessTopicRoute {
+  scope: 'thread' | 'chat';
+  anchor: string;
+  /** Original topic root recovered from daemon-owned session/ask evidence. */
+  messageRootId: string;
+  runtimeRoutingAnchor?: string;
+}
+
 export interface EventHandlers {
+  /** Program-only reserved protocol ingress, before ordinary routing and loop budgets. */
+  internalTaskIngressChatId?: string;
+  handleInternalTaskMessage?: InternalTaskIngressHandler;
   /** Exact host-installed capture. Must synchronously persist before returning
    * true; thrown persistence errors must not fall through to ordinary routing. */
   captureHumanInput?: (data: any) => boolean;
@@ -5808,6 +5843,14 @@ export interface EventHandlers {
   ) => SubtopicMentionlessHandoff | null | Promise<SubtopicMentionlessHandoff | null>;
   /** Resolve a persisted topic reply alias back to its owning chat-scope session. */
   resolveReplyThreadAlias?: (rootId: string, chatId: string, larkAppId: string) => { chatId: string; sessionId: string; anchor?: string } | null;
+  /** Recover an existing same-app/same-chat topic only when Lark omitted root_id.
+   *  The daemon must require either an exact native thread-id session match or an
+   *  exact pending-ask card quote; unknown native topic seeds return null. */
+  resolveRootlessTopicReply?: (
+    topic: { threadId: string; parentMessageId?: string },
+    chatId: string,
+    larkAppId: string,
+  ) => RootlessTopicRoute | null;
   /** Resolve whether a reply inside a topic of `chatId` replies to a
    *  cross-chat message sent by an active session of `larkAppId` in another
    *  chat. Only a reply inside a topic ({@link larkTopicReply}) can follow: a
@@ -6047,12 +6090,14 @@ async function maybeApplySharedTopicSeed(input: {
    */
   chatManagerAddressed?: () => Promise<boolean>;
   mentionsOtherInChat?: () => Promise<boolean>;
+  /** A thin event was already resolved to an existing topic; never reseed it at messageId. */
+  existingTopicRecovered?: boolean;
 }): Promise<string | undefined> {
   const {
     larkAppId, chatId, chatType, message, senderOpenId, messageId, routing,
-    forceTopicApplied, chatManagerAddressed, mentionsOtherInChat,
+    forceTopicApplied, chatManagerAddressed, mentionsOtherInChat, existingTopicRecovered,
   } = input;
-  if (forceTopicApplied) return undefined;
+  if (forceTopicApplied || existingTopicRecovered) return undefined;
   // This helper only seeds a shared reply topic. A message with both fields is
   // already a reply inside a native thread; folding it would divert an owned
   // thread session back into the group lobby and split one topic's context.
@@ -6363,9 +6408,22 @@ function privateIntakeDeliveryLane(appId: string, ownerOpenId: string): string {
   return 'oncall-private-intake:' + appId + ':' + ownerOpenId;
 }
 
+function resolveEventChatMode(
+  larkAppId: string,
+  chatId: string,
+  attempt: ChatModeEventAttempt | undefined,
+) {
+  // A missing or mismatched context is expected after restart/failover and must
+  // never borrow another chat's result. Fall back to the ordinary shared cache.
+  return attempt?.larkAppId === larkAppId && attempt.chatId === chatId
+    ? attempt.resolveLenient()
+    : getChatMode(larkAppId, chatId);
+}
+
 async function decideRoutingWithSource(
   larkAppId: string,
   message: any,
+  chatModeAttempt?: ChatModeEventAttempt,
 ): Promise<RoutingDecision> {
   const threadId: string | undefined = message.thread_id;
   const chatType: string = message.chat_type ?? 'group';
@@ -6400,7 +6458,7 @@ async function decideRoutingWithSource(
   }
 
   // Group chat — fetch chat_mode (cached) to disambiguate 话题群 from 普通群.
-  const mode = await getChatMode(larkAppId, chatId);
+  const mode = await resolveEventChatMode(larkAppId, chatId, chatModeAttempt);
   if (mode === 'topic') {
     return { scope: 'thread', anchor: messageId, source: 'topic-chat' };
   }
@@ -6432,6 +6490,47 @@ export async function decideRouting(
 ): Promise<{ scope: 'thread' | 'chat'; anchor: string }> {
   const { scope, anchor } = await decideRoutingWithSource(larkAppId, message);
   return { scope, anchor };
+}
+
+/** Apply daemon-verified same-chat evidence to a thin native-topic event. Do not
+ * put this in decideRoutingWithSource: that primitive is also used for unresolved
+ * auto-start candidates, which must not perform session/ask lookups. */
+function recoverRootlessTopicRouting(
+  handlers: EventHandlers,
+  larkAppId: string,
+  message: any,
+  routing: { scope: 'thread' | 'chat'; anchor: string },
+): RootlessTopicRoute | null {
+  if (message.chat_type !== 'group' || message.root_id || !isNativeTopicId(message.thread_id)) return null;
+  const parentMessageId = typeof message.parent_id === 'string' && message.parent_id.length > 0
+    ? message.parent_id
+    : undefined;
+  let match: RootlessTopicRoute | null;
+  try {
+    match = handlers.resolveRootlessTopicReply?.({
+      threadId: message.thread_id,
+      ...(parentMessageId ? { parentMessageId } : {}),
+    }, message.chat_id, larkAppId) ?? null;
+  } catch (err) {
+    // Recovery is an enhancement over the legacy messageId anchor, never the
+    // only path. A session-store/ask lookup failure must leave routing on the
+    // legacy fallback instead of aborting the whole event (the outer handler
+    // would otherwise drop the message).
+    logger.warn(
+      `[rootless-topic:${larkAppId}] recovery lookup failed, keeping legacy routing: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return null;
+  }
+  if (!match) return null;
+  routing.scope = match.scope;
+  routing.anchor = match.anchor;
+  logger.info(
+    `[rootless-topic:${larkAppId}] recovered msg=${String(message.message_id).substring(0, 12)} `
+    + `chat=${String(message.chat_id).substring(0, 12)} thread=${message.thread_id} `
+    + `→ ${match.scope}=${match.anchor.substring(0, 12)}`,
+  );
+  return match;
 }
 
 async function classifySummaryChatKind(input: {
@@ -7010,8 +7109,9 @@ export interface LarkEventDispatcherRuntimeOptions {
       waitForReceiveRow?: boolean;
     },
   ) => Promise<{ orderingKey?: string; reason?: string }>;
-  /** Wait (bounded) for the chat's topology before a receive row is keyed. */
-  awaitPrimaryOrderingChatMode?: (chatId: string | undefined) => Promise<void> | undefined;
+  /** Wait (bounded) for the chat's topology before a receive row is keyed. The
+   * durable eventId lets serial ingress/consumer stages share one raw attempt. */
+  awaitPrimaryOrderingChatMode?: (chatId: string | undefined, eventId?: string) => Promise<void> | undefined;
   /** Leader-fenced history recovery ingress. Defaults to enqueuePrimary for
    * backward compatibility with single-replica callers and tests. */
   enqueuePrimaryRecovery?: (input: {
@@ -7345,6 +7445,7 @@ export function createLarkEventDispatcherRuntime(
     beforeDispatch: () => void,
   ): Promise<DurableLarkCanonicalHandlerResult | void> => {
     const ctx: RoutingContext = {
+      ...hostedRoutingTurnSource(),
       larkAppId, chatId: binding.chatId, chatType: 'p2p', scope: 'thread', anchor: binding.rootMessageId,
       messageId: data.message.message_id, oncallPrivateIntake: binding,
     };
@@ -7391,6 +7492,26 @@ export function createLarkEventDispatcherRuntime(
     return true;
   };
 
+  function internalTaskIngress(data: any): ReturnType<InternalTaskIngressHandler> | undefined {
+    if (!handlers.handleInternalTaskMessage) return undefined;
+    const message = data?.message;
+    if (!handlers.internalTaskIngressChatId || message?.chat_id !== handlers.internalTaskIngressChatId
+      || !['app', 'bot'].includes(data?.sender?.sender_type)) return undefined;
+    if (isUnsupportedInternalTaskWire(message)) {
+      logger.warn('[internal-task] unsupported protocol wire quarantined');
+      return Promise.resolve({ kind: 'consumed' as const });
+    }
+    const text = extractInternalTaskProtocolText(message);
+    if (text === undefined) return undefined;
+    const sender = data?.sender;
+    return handlers.handleInternalTaskMessage({
+      text, receiverAppId: larkAppId, messageId: message.message_id,
+      chatId: message.chat_id, rootId: message.root_id || message.message_id,
+      sender: { type: sender?.sender_type, appId: sender?.sender_id?.app_id,
+        openId: sender?.sender_id?.open_id, unionId: sender?.sender_id?.union_id },
+    });
+  }
+
   async function processMessageEvent(
     data: any,
     seedRoutingGate?: { ready: Promise<void>; complete: () => void },
@@ -7406,6 +7527,15 @@ export function createLarkEventDispatcherRuntime(
       let message = data.message;
       const sender = data.sender;
       if (!message) return;
+      const internal = internalTaskIngress(data);
+      if (internal) {
+        const result = await internal;
+        if (result.kind === 'retry') {
+          if (primary) return result;
+          throw new Error(`internal task ingress retry: ${result.reason}`);
+        }
+        return primary ? { kind: 'ignored', reason: 'internal task protocol consumed' } : undefined;
+      }
 
       // Close the open_id startup race: probeBotOpenId is fire-and-forget at
       // startup, so an @ arriving in that window would hit isBotMentioned with
@@ -7648,9 +7778,9 @@ export function createLarkEventDispatcherRuntime(
       // 日志。
       const senderType = sender?.sender_type;
       const isBotSenderType = senderType === 'app' || senderType === 'bot';
-      // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零 Bot↔Bot 计数。
+      // 接收端防乒乓：真人在这个话题发的新消息（非历史回放、非合并转发）清零该话题所有发送方计数与提示冷却。
       if (senderType === 'user' && !data.__durableRecovery && message.message_type !== 'merge_forward') {
-        try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(botLoopKey(chatId, message.root_id)); }
+        try { BotLoopBreaker.open(config.session.dataDir, larkAppId).humanMessage(chatId, message.root_id); }
         catch (err) { logger.warn(`[bot-loop:${larkAppId}] reset failed: ${err}`); }
       }
       const appTargets = getBot(larkAppId).config.substituteMode;
@@ -7804,13 +7934,13 @@ export function createLarkEventDispatcherRuntime(
         }
         const substituteDecision = !explicitlyMentionedThisBot && chatType === 'group'
             && resolveSubstituteMention(getBot(larkAppId).config.substituteMode, message, true)
-          ? await decideRoutingWithSource(larkAppId, message)
+          ? await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt)
           : undefined;
         const substituteRoute = substituteDecision
           ? await resolveSubstituteMessageRoute({
               larkAppId, message, chatType,
               ownsSession: () => handlers.isSessionOwner?.(substituteDecision.anchor, larkAppId) ?? false,
-            })
+            }, primary?.context.chatModeAttempt)
           : undefined;
         if (substituteRoute?.kind === 'drop') {
           logger.info(
@@ -7839,7 +7969,7 @@ export function createLarkEventDispatcherRuntime(
         // 只有满足形态门才免 @ 自动开工；否则保持原有「未 @ 即忽略」语义。
         if (!explicitlyMentionedThisBot && !substituteTrigger) {
           if (getBot(larkAppId).config.autoStartOnNewTopic === true && !getBot(larkAppId).config.autoStartExcludedChats?.includes(chatId) && chatType === 'group') {
-            const seedDecision = await decideRoutingWithSource(larkAppId, message);
+            const seedDecision = await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
             // P3 — 镜像人分支「话题群 → 普通群 (reverse conversion)」那道 forceRefresh
             // 守卫：decideRoutingWithSource 判 topic-chat 种子靠的是**缓存** chat_mode
             //（5min TTL）。管理员把话题群翻回普通群后缓存可能仍是 'topic'，于是一条本该
@@ -7912,7 +8042,7 @@ export function createLarkEventDispatcherRuntime(
                 `[auto-start:新话题] ${chatId.substring(0, 12)} 其他机器人开新话题免@自动开工 ` +
                 `msg=${messageId.substring(0, 12)} sender=${senderOpenId?.substring(0, 12) ?? '-'} reason=${seedBotTalk.reason}`,
               );
-              const seedCtx: RoutingContext = { chatId, messageId, chatType, larkAppId, scope: seedScope, anchor: seedAnchor };
+              const seedCtx: RoutingContext = { ...hostedRoutingTurnSource(), chatId, messageId, chatType, larkAppId, scope: seedScope, anchor: seedAnchor };
               const seedPayload = { data, ctx: seedCtx, ownsSession: false };
               if (primary) {
                 preparePrimaryRoutingContext(seedCtx, primary);
@@ -7931,7 +8061,7 @@ export function createLarkEventDispatcherRuntime(
           }
           return;
         }
-        const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message);
+        const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
         const ctx = { scope: decision.scope, anchor: decision.anchor };
         // Legacy /t provenance backfill reads an immutable root message and may
         // persist a marker. Keep that state mutation behind the same talk gate
@@ -7976,6 +8106,7 @@ export function createLarkEventDispatcherRuntime(
             + `sourceChat=${botCrossChatFollowUp.sourceChatId.substring(0, 12)} session=${botCrossChatFollowUp.sourceSessionId.substring(0, 8)}`,
           );
           const routedCtx: RoutingContext = {
+            ...hostedRoutingTurnSource(),
             scope: botCrossChatFollowUp.scope,
             anchor: botCrossChatFollowUp.anchor,
             ...(botCrossChatFollowUp.runtimeRoutingAnchor
@@ -8000,6 +8131,38 @@ export function createLarkEventDispatcherRuntime(
             .catch(err => logger.error(`Error handling cross-chat bot @mention: ${err}`));
           return;
         }
+        // Pre-resolve cold-sibling identity so a proven sibling can use the same
+        // rootless recovery as an already-authorized bot. Rejection/grant side
+        // effects stay at the original gate below, AFTER ownership/fold checks;
+        // moving those side effects ahead would change the existing grant path.
+        let siblingAuthorized = false;
+        let siblingResolutionFailure: { reason: string } | undefined;
+        if (!botTalk.allowed && botTalk.reason !== 'blocked') {
+          // Cold-start self-heal: the cross-ref (bot-openids-<appId>.json) is
+          // learned lazily from observed mentions[], so the FIRST bot→bot
+          // direct @ from a same-deployment sibling can arrive before the
+          // receiver has learned that sibling's receiver-scoped open_id.
+          // Confirm the sender against the group's LIVE `/members/bots` roster:
+          // accept only one locally-configured sibling with independently
+          // confirmed membership; errors/ambiguity fail closed below.
+          const sibling = await resolveSiblingBotBySenderOpenId(larkAppId, chatId, senderOpenId)
+            .catch((err): { ok: false; reason: string } => ({ ok: false, reason: `resolve_threw: ${err?.message ?? String(err)}` }));
+          if (sibling.ok) {
+            siblingAuthorized = true;
+            updateBotOpenIdCrossRef(config.session.dataDir, larkAppId, [
+              { name: sibling.botName, id: { open_id: sibling.senderOpenId } },
+            ]);
+            logger.info(`Lazy sibling cross-ref backfill: ${sibling.botName} → ${senderOpenId?.substring(0, 12)} (was cold; skipping /grant)`);
+          } else {
+            siblingResolutionFailure = sibling;
+          }
+        }
+        const rootlessTopicRecovery = botTalk.allowed || siblingAuthorized
+          ? recoverRootlessTopicRouting(handlers, larkAppId, message, ctx)
+          : null;
+        const rootlessTopicRecoveryIsCurrent = () => !!rootlessTopicRecovery
+          && ctx.scope === rootlessTopicRecovery.scope
+          && ctx.anchor === rootlessTopicRecovery.anchor;
         if (botTalk.allowed) {
           await promoteExplicitP2pTopicIfNeeded({
             larkAppId, chatId, chatType, message, routing: ctx, routingSource: decision.source,
@@ -8007,8 +8170,8 @@ export function createLarkEventDispatcherRuntime(
         }
         // Honor `/t` / `/topic` from bot senders too, aligning with the human
         // path so an explicit `@bot /t …` handoff seeds a fresh topic instead of
-        // sticking to chat-scope. Applied BEFORE the gate (and the shared-topic
-        // fold) so vetting keys on the FINAL routing: `/t` rewrites ctx to a
+        // sticking to chat-scope. Applied BEFORE the shared-topic fold so vetting
+        // keys on the FINAL routing: `/t` rewrites ctx to a
         // brand-new {thread, messageId} anchor. forceTopicApplied also suppresses
         // the shared-topic fold below — a `/t` seed wins over shared, same
         // precedence as the human path.
@@ -8019,7 +8182,7 @@ export function createLarkEventDispatcherRuntime(
           logger.info(`[/t] Force-topic override (bot sender): msg=${messageId.substring(0, 12)} → thread-scope, anchor=msg`);
         }
         const ownsThreadSession = ctx.scope === 'thread'
-          ? (handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? false)
+          ? (rootlessTopicRecoveryIsCurrent() || (handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? false))
           : false;
         let replyRootId: string | undefined;
         if (!substituteTrigger) {
@@ -8030,58 +8193,20 @@ export function createLarkEventDispatcherRuntime(
           if (!replyRootId) {
             replyRootId = await maybeApplySharedTopicSeed({
               larkAppId, chatId, chatType, message, senderOpenId, messageId, routing: ctx, forceTopicApplied: forcedTopic,
+              existingTopicRecovered: rootlessTopicRecoveryIsCurrent(),
             });
           }
         }
-        // Foreign-bot @mention gate: apply the same vetted-peer/talk-only
-        // boundary to chat scope, regular-group threads, and native topic
-        // threads. Previously native topic replies skipped this outer gate and
-        // were silently dropped by daemon's second evaluateTalk check, so the
-        // owner never saw a grant card. Owning an existing session is not an
-        // authorization source; a revoked/unknown bot must still pass
-        // evaluateBotTalk (the single talk predicate — see its doc for the two
-        // deliberate human/bot deltas) or prove itself a sibling below.
-        //
-        // 这里**只判 evaluateBotTalk**。以前是手抄的 OR 链，每加一条 talk 源就漏一次：
-        // oncall 漏过、开放模式漏过、allowedChatGroups 又漏过（整群 /grant 后人通 bot 卡）。
-        // 要加新的 talk 放行源，改 evaluateTalk（人/bot 同时生效），不要在这里加腿；
-        // test/bot-talk-parity.test.ts 会盯着这条约束。
-        //
-        // 唯一留在闸门里的 bot 专属逻辑是下面的 cross-ref 冷启动自愈：它不是一条
-        // 授权来源，而是「同部署兄弟 bot 的身份还没学到」这个**识别**问题的补救。
-        let siblingAuthorized = false;
-        if (!botTalk.allowed) {
-          // 黑名单 bot：静默 return，不做 sibling 冷启动自愈（否则被黑的同部署
-          // 兄弟 bot 会经这条识别补救旁路绕过否决腿直接路由）、不发授权卡。
+        // Foreign-bot @mention gate: ownership is conversational state, never
+        // authorization. Keep rejection here so existing ownership/fold probes
+        // and grant-card context remain byte-for-byte on the legacy path.
+        if (!botTalk.allowed && !siblingAuthorized) {
           if (botTalk.reason === 'blocked') return;
-          // Cold-start self-heal: the cross-ref (bot-openids-<appId>.json) is
-          // learned lazily from observed mentions[], so the FIRST bot→bot
-          // direct @ from a same-deployment sibling can arrive before the
-          // receiver has learned that sibling's receiver-scoped open_id
-          // (Lark open_id is per-app). That raced a real sibling into this
-          // "unknown external bot" branch and mis-fired a /grant card
-          // (regression from ec146a49). Before deciding unknown, confirm the
-          // sender against the group's LIVE `/members/bots` roster: accept
-          // only when it binds to exactly one locally-configured sibling of
-          // the same unique name that independently confirms is_in_chat.
-          // Fails closed to the grant card on any API error / ambiguity /
-          // genuine external bot — never a name-only shortcut.
-          const sibling = await resolveSiblingBotBySenderOpenId(larkAppId, chatId, senderOpenId)
-            .catch((err): { ok: false; reason: string } => ({ ok: false, reason: `resolve_threw: ${err?.message ?? String(err)}` }));
-          if (sibling.ok) {
-            siblingAuthorized = true;
-            // Persist the newly-proven mapping so subsequent @s from this
-            // sibling hit isKnownPeerBot directly (no live API roundtrip).
-            updateBotOpenIdCrossRef(config.session.dataDir, larkAppId, [
-              { name: sibling.botName, id: { open_id: sibling.senderOpenId } },
-            ]);
-            logger.info(`Lazy sibling cross-ref backfill: ${sibling.botName} → ${senderOpenId?.substring(0, 12)} (was cold; skipping /grant)`);
-          } else {
-            logger.info(`Foreign bot @mention not a known sibling (${sibling.reason}); sending grant request card`);
-            if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
-            await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId, data);
-            return;
-          }
+          const reason = siblingResolutionFailure?.reason ?? 'identity_unavailable';
+          logger.info(`Foreign bot @mention not a known sibling (${reason}); sending grant request card`);
+          if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
+          await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId, data);
+          return;
         }
         if (substituteTrigger && substituteRoute?.kind === 'trigger' && substituteRoute.chatMode === 'group') {
           ctx.scope = 'chat';
@@ -8091,29 +8216,56 @@ export function createLarkEventDispatcherRuntime(
         if (chatType === 'p2p' && forcedTopic) {
           recordP2pForceTopicRoot(larkAppId, messageId, chatId);
         }
-        // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：同一话题自上次真人发言以来，30 分钟内点名本 Bot 的 Bot 消息超过上限就丢弃。
+        // 接收端熔断（放在授权闸门之后：只有真正会唤醒本 Bot 的消息计数，未授权/黑名单 Bot 耗不掉额度）：
+        // 按「发送方身份 × 群 × 话题」计数，多个协作 Bot 各用各的额度；超过生效上限就丢弃。
+        // enabled=false 时完全不计数、不拦截。
         if (!substituteTrigger && !data.__durableRecovery && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)) {
-          let admitted = true;
-          let notify = false;
-          try {
-            const breaker = BotLoopBreaker.open(config.session.dataDir, larkAppId);
-            const key = botLoopKey(chatId, message.root_id);
-            admitted = breaker.admitBotMessage(key, messageId);
-            // 先落盘再发提示：发送失败宁可这个窗口少一次提示，也不重复刷屏。多副本 primary 不发提示。
-            notify = !admitted && !primary && breaker.claimDropNotice(key);
-          }
-          catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
-          if (!admitted) {
-            logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns since the last human message`);
-            if (notify) {
-              const notice = t('bot_loop.dropped_notice', { limit: resolveBotLoopLimit(), minutes: BOT_LOOP_WINDOW_MS / 60_000 }, localeForBot(larkAppId));
-              void replyMessage(larkAppId, messageId, notice).catch(err => logger.warn(`[bot-loop:${larkAppId}] drop notice failed: ${err}`));
+          const loopCfg = resolveBotLoopBreaker({
+            global: readGlobalConfig().botLoopBreaker,
+            bot: getBot(larkAppId).config.botLoopBreaker,
+          });
+          if (loopCfg.enabled) {
+            let admitted = true;
+            let notify = false;
+            try {
+              const breaker = BotLoopBreaker.open(config.session.dataDir, larkAppId);
+              const key = botLoopKey(chatId, message.root_id, senderOpenId);
+              admitted = breaker.admitBotMessage(key, messageId, loopCfg.limit);
+              // 提示按话题去重：先落盘再发送，发送失败宁可这个窗口少一次提示，也不重复刷屏。多副本 primary 不发提示。
+              notify = !admitted && !primary && breaker.claimDropNotice(botLoopTopicKey(chatId, message.root_id));
             }
-            return;
+            catch (err) { logger.warn(`[bot-loop:${larkAppId}] breaker unavailable: ${err}`); }
+            if (!admitted) {
+              logger.warn(`[bot-loop:${larkAppId}] dropped bot message ${messageId.substring(0, 12)} in ${chatId.substring(0, 12)}/${String(message.root_id ?? '-').substring(0, 12)}: too many bot-to-bot turns from one sender since the last human message`);
+              if (notify) {
+                const notice = t('bot_loop.dropped_notice', { limit: loopCfg.limit, minutes: BOT_LOOP_WINDOW_MS / 60_000 }, localeForBot(larkAppId));
+                void replyMessage(larkAppId, messageId, notice).catch(err => logger.warn(`[bot-loop:${larkAppId}] drop notice failed: ${err}`));
+              }
+              return;
+            }
           }
         }
         logger.info(`Bot-to-bot @mention detected (scope=${ctx.scope}): routing to handleThreadReply`);
-        const routedCtx = { ...ctx, chatId, messageId, chatType, larkAppId, replyRootId, substituteTrigger };
+        // A substitute handoff must not be preempted by the recovered ask root,
+        // mirroring the human-path gate below.
+        const botRootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
+        const routedCtx = {
+          ...ctx,
+          ...(botRootlessRecoveryCarries ? {
+            recoveredThreadRootId: rootlessTopicRecovery!.messageRootId,
+            ...(rootlessTopicRecovery!.runtimeRoutingAnchor
+              ? { runtimeRoutingAnchor: rootlessTopicRecovery!.runtimeRoutingAnchor }
+              : {}),
+          } : {}),
+          chatId,
+          messageId,
+          chatType,
+          larkAppId,
+          replyRootId: replyRootId ?? (botRootlessRecoveryCarries && ctx.scope === 'chat'
+            ? rootlessTopicRecovery!.messageRootId
+            : undefined),
+          substituteTrigger,
+        };
         // Only substitute turns add a post-wait check; ordinary direct mentions
         // retain their existing delivery path and downstream permission gates.
         const deliverBotMessage = async () => {
@@ -8322,12 +8474,18 @@ export function createLarkEventDispatcherRuntime(
         );
       }
 
-      const decision = await decideRoutingWithSource(larkAppId, message);
+      const decision = await decideRoutingWithSource(larkAppId, message, primary?.context.chatModeAttempt);
       const routing: { scope: 'thread' | 'chat'; anchor: string } = {
         scope: decision.scope,
         anchor: decision.anchor,
       };
-      let routingSource = decision.source;
+      const rootlessTopicRecovery = isAllowed
+        ? recoverRootlessTopicRouting(handlers, larkAppId, message, routing)
+        : null;
+      const rootlessTopicRecoveryIsCurrent = () => !!rootlessTopicRecovery
+        && routing.scope === rootlessTopicRecovery.scope
+        && routing.anchor === rootlessTopicRecovery.anchor;
+      let routingSource = rootlessTopicRecovery ? 'real-thread' : decision.source;
       // Default/chat-mode DMs normally stay in one flat chat-scope session, even
       // when Lark supplies root_id + thread_id. An explicitly seeded topic (for
       // example via /t) is the exception: an app-scoped /t provenance marker or
@@ -8391,7 +8549,7 @@ export function createLarkEventDispatcherRuntime(
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group' && isSubstituteAllowedChat(substituteCfg, chatId)) {
-        const chatMode = await getChatMode(larkAppId, chatId);
+        const chatMode = await resolveEventChatMode(larkAppId, chatId, primary?.context.chatModeAttempt);
         const modeSupported = chatMode === 'group'
           // 话题群支持默认开（缺省=开，normalize 只在显式 false 时关）。
           || (chatMode === 'topic' && substituteCfg.topicGroups !== false);
@@ -8559,6 +8717,7 @@ export function createLarkEventDispatcherRuntime(
       // write happens post external-authorization in dispatchHumanMessageViaHandlers.
       let topicLeaseClaimCandidacy: RoutingContext['topicLeaseClaim'];
       let aliasForRoot: { chatId: string; sessionId: string; anchor?: string } | null | undefined;
+      let soloAliasGroupStats: { userCount: number; botCount: number } | null = null;
       const inboundMessageType = message.message_type ?? message.msg_type;
       const canAnswerGroupUnmentioned = mentionModeForAlias !== 'always'
         || getBot(larkAppId).config.chatManagerEnabled === true
@@ -8635,20 +8794,40 @@ export function createLarkEventDispatcherRuntime(
 
       // Shared-mode follow-up: a non-@ message inside a Lark thread can belong
       // to the regular group's chat-scope session when that root was registered
-      // as a shared-topic alias. Whether a 普通群 answers it without an @mention
-      // is governed by the bot-global mention policy: 'always' (default) keeps
-      // "@ required" so this fold-back is skipped (non-@ thread chatter falls
-      // through to the gate below and is ignored — only an explicit @ continues
-      // a shared topic); 'topic', 'never' and 'ambient' enable the seamless
-      // no-@ fold-back. Carve-out: under 'topic' / 'ambient', a non-@ reply
-      // that @mentions another specific member (person/bot) is a redirect to
-      // someone else → back off, don't fold it in (mentionsOtherInChat).
-      // 'never' stays unconditional by design.
-      if (!substituteTopicSession && !explicitlyMentionedThisBot
-          && !yieldToImportedTopicHandler
-          && !importedTopicCoordinatorFolded
-          && mentionModeForAlias !== 'always'
-          && routing.scope === 'thread' && !!larkThreadReply(message) && chatType === 'group'
+      // as a shared-topic alias. 'topic', 'never' and 'ambient' enable the
+      // seamless no-@ fold-back below. The default 'always' policy still skips
+      // it in ordinary multi-member groups, but a verified 1-human/1-bot group
+      // is admitted by soloGroupMentionBypass later; fold FIRST in that case so
+      // the bypass cannot create an orphan thread owner at the alias root.
+      // Both the solo and topic/ambient paths yield to another in-chat @target.
+      const sharedAliasFoldEligible = !substituteTopicSession
+        && !explicitlyMentionedThisBot
+        && !yieldToImportedTopicHandler
+        && !importedTopicCoordinatorFolded
+        && routing.scope === 'thread'
+        && !!unmentionedThreadReply
+        && chatType === 'group';
+      let soloAlwaysAliasFold = false;
+      if (sharedAliasFoldEligible
+          && mentionModeForAlias === 'always'
+          && isAllowed
+          && !messageListener
+          && !substituteTrigger
+          && isSoloGroupMentionBypassEnabled(larkAppId, chatId)
+          && ['chat', 'shared'].includes(resolveRegularGroupMode(larkAppId, chatId))
+          && !(handlers.isSessionOwner?.(unmentionedThreadReply!.rootMessageId, larkAppId) ?? false)) {
+        const mentionsOther = mentionsAnotherMember(larkAppId, message)
+          && await mentionsOtherInChat();
+        if (!mentionsOther) {
+          soloAliasGroupStats = await getGroupStats(larkAppId, chatId, {
+            requireFresh: !!primary,
+            revalidateSolo: mentionsAnotherMember(larkAppId, message),
+          });
+          soloAlwaysAliasFold = soloAliasGroupStats.userCount <= 1 && soloAliasGroupStats.botCount <= 1;
+        }
+      }
+      if (sharedAliasFoldEligible
+          && (mentionModeForAlias !== 'always' || soloAlwaysAliasFold)
           && !((mentionModeForAlias === 'topic' || mentionModeForAlias === 'ambient') && await mentionsOtherInChat())) {
         const alias = aliasForRoot !== undefined
           ? aliasForRoot
@@ -8711,13 +8890,15 @@ export function createLarkEventDispatcherRuntime(
         ? false
         : await maybeApplyForceTopicOverride(routing, message, messageId, larkAppId, handlers.validateTopicHeader);
       if (forceTopicApplied) {
+        if (rootlessTopicRecovery && !rootlessTopicRecoveryIsCurrent()) routingSource = decision.source;
         logger.info(`[/t] Force-topic override: msg=${messageId.substring(0, 12)} → thread-scope, anchor=msg`);
       }
 
-      let ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+      let ownsSession = rootlessTopicRecoveryIsCurrent()
+        || (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false);
 
       const ownsThreadSessionBeforeFold = routing.scope === 'thread'
-        ? (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)
+        ? (rootlessTopicRecoveryIsCurrent() || (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false))
         : false;
       // Same placement rule as the bot-sender path above.
       const crossChatTopicReply = larkTopicReply(message);
@@ -8758,6 +8939,7 @@ export function createLarkEventDispatcherRuntime(
             // 负责人 seed 不得把它并进群级会话；监听支路不传负责人回调即可保持原路由。
             chatManagerAddressed: messageListener ? undefined : chatManagerAddressed,
             mentionsOtherInChat,
+            existingTopicRecovered: rootlessTopicRecoveryIsCurrent(),
           });
           if (seedReplyRootId) {
             replyRootId = seedReplyRootId;
@@ -8971,8 +9153,8 @@ export function createLarkEventDispatcherRuntime(
         // 群里——飞书允许 @ 群外的人,重查后仍是 1人1bot 就照常走末条 solo 放行。
         // 缓存已是多人/多 bot 时直接用缓存,多 bot 群里的 @ 不会多打 API。
         const mentionsOtherSyntactic = mentionsAnotherMember(larkAppId, message);
-        let stats: { userCount: number; botCount: number } | null = null;
-        if (soloGroupMentionBypass && ownsSession && !replyRootId && mentionMode !== 'never') {
+        let stats: { userCount: number; botCount: number } | null = soloAliasGroupStats;
+        if (!stats && soloGroupMentionBypass && ownsSession && !replyRootId && mentionMode !== 'never') {
           stats = await getGroupStats(larkAppId, chatId, { requireFresh: !!primary, revalidateSolo: mentionsOtherSyntactic });
         }
         // ambient / 已拥有话题的 topic 条款及单话题限时租约要用 mentionsOther：
@@ -9311,18 +9493,32 @@ export function createLarkEventDispatcherRuntime(
           `chat=${chatId.substring(0, 12)} kind=${summaryCommandMatch.chatKind}`,
         );
       }
+      // A configured substitute handoff addresses another actor: it must win over
+      // the recovered topic/ask root, otherwise the answer text is settled as the
+      // original ask before the substitute turn runs. Keep the recovered scope/
+      // anchor placement but drop the recovered-root metadata that drives ask match.
+      const rootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
       const ctx: RoutingContext = {
+        ...hostedRoutingTurnSource(),
         chatId: crossChatFollowUp?.sourceChatId ?? chatId,
         messageId,
         chatType,
         larkAppId,
         ...routing,
+        ...(rootlessRecoveryCarries ? {
+          recoveredThreadRootId: rootlessTopicRecovery!.messageRootId,
+          ...(rootlessTopicRecovery!.runtimeRoutingAnchor
+            ? { runtimeRoutingAnchor: rootlessTopicRecovery!.runtimeRoutingAnchor }
+            : {}),
+        } : {}),
         ...(crossChatFollowUp?.runtimeRoutingAnchor
           ? { runtimeRoutingAnchor: crossChatFollowUp.runtimeRoutingAnchor }
           : {}),
         ...(crossChatFollowUp ? { crossChatThreadFollowUp: crossChatFollowUp } : {}),
         regularGroupTopLevel: !crossChatFollowUp && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread'),
-        replyRootId,
+        replyRootId: replyRootId ?? (rootlessRecoveryCarries && routing.scope === 'chat'
+          ? rootlessTopicRecovery!.messageRootId
+          : undefined),
         promptOverride,
         commandTrigger,
         summaryCommand: summaryCommandTriggered && summaryCommandMatch
@@ -10241,6 +10437,14 @@ export function createLarkEventDispatcherRuntime(
       // redacted event in Inbox. The claimed consumer performs capture below,
       // so a crash before ACK cannot lose accepted input and a crash after ACK
       // cannot bypass the provider-neutral retry/fencing path.
+      // Non-primary protocol acceptance must finish before SDK ACK and before
+      // generic seen-message claiming. The internal inbox owns event deduplication.
+      if (!runtimeOptions.enqueuePrimary) {
+        const internal = internalTaskIngress(data);
+        if (internal) return internal.then(result => {
+          if (result.kind === 'retry') throw new Error(`internal task ingress retry: ${result.reason}`);
+        });
+      }
       const privateIngressKind = privateOncallIngressKind(larkAppId, data);
       const privateIngress = privateIngressKind !== undefined;
       if (!privateReceiptSettled && !runtimeOptions.enqueuePrimary
@@ -10274,7 +10478,7 @@ export function createLarkEventDispatcherRuntime(
       const ingressAnchor = rawMessageIngressAnchor(larkAppId, rawMessage);
       if (runtimeOptions.enqueuePrimary && !isTraeLoginCallbackEvent(data)) {
         const chatModeReady = rawMessage?.chat_type === 'group'
-          ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id)
+          ? runtimeOptions.awaitPrimaryOrderingChatMode?.(rawMessage?.chat_id, eventKey)
           : undefined;
         return enqueuePrimaryInArrivalOrder(async () => {
           if (chatModeReady) await chatModeReady;
@@ -10816,6 +11020,11 @@ export function createLarkEventDispatcherRuntime(
             if (threadPositionCache.observeMessage(larkAppId, rawMessage?.thread_id, rawMessage?.message_id ?? message.messageId)) {
               threadPositionCache.markDirty(larkAppId, rawMessage?.thread_id);
             }
+          }
+          if (message.eventType === 'lark.im.message.receive_v1') {
+            const internal = internalTaskIngress(message.data);
+            if (internal) return internal.then(result => result.kind === 'retry' ? result
+              : { kind: 'ignored' as const, reason: 'internal task protocol persisted' });
           }
           if (message.eventType === 'lark.im.message.receive_v1' && !hasPrivateOncallIngress(larkAppId, message.data)) {
             try {

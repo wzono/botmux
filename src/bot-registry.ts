@@ -1,5 +1,6 @@
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
+import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -34,7 +35,7 @@ import {
   type SandboxMode,
 } from './adapters/cli/sandbox-mode.js';
 import type { BackendType, HerdrBackendConfig } from './adapters/backend/types.js';
-import { normalizeHerdrBackendConfig } from './adapters/backend/types.js';
+import { normalizeHerdrBackendConfig, normalizeHerdrIdlePollMaxMs, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS, DEFAULT_HERDR_IDLE_POLL_MAX_MS } from './adapters/backend/types.js';
 import { normalizeMojoConfig, type MojoConfig } from './adapters/backend/mojo-types.js';
 import type { RiffBackendConfig } from './adapters/backend/riff-backend.js';
 import {
@@ -94,6 +95,7 @@ import {
   parseLarkTransportConfig,
   type LarkTransportConfig,
 } from './im/lark/hosted/transport-config.js';
+import { syncHostedOAuthApp } from './utils/hosted-oauth-transport.js';
 import type { BotSkillPolicy, SkillSelector } from './core/skills/types.js';
 import { normalizeStartupCommandList } from './core/startup-commands.js';
 import { DAEMON_COMMANDS, SLASH_COMMAND_SHAPE } from './core/passthrough-commands.js';
@@ -128,8 +130,10 @@ import type { FeedbackPolicy, FeedbackPolicyInput } from './services/feedback-po
 import { normalizeOncallGroupPolicy, type OncallGroupPolicy } from './services/oncall-group-policy.js';
 import { normalizeNoProgressNotifyPolicy, type NoProgressNotifyPolicy } from './services/no-progress-notify-policy.js';
 import { normalizePromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
+import { normalizeClaudeCodeBotConfig, type ClaudeCodeBotConfig } from './services/claude-mcp-isolation-policy.js';
 import { normalizeProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { normalizeIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
+import { normalizeAutoCompactConfig, type AutoCompactConfig } from './services/auto-compact-policy.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
 import { normalizeFeedbackPolicyLayer } from './services/feedback-policy-resolver.js';
@@ -1077,6 +1081,17 @@ function sandboxPathList(raw: unknown, field: string, i: number): string[] {
   return normalizeStringList(raw);
 }
 
+/** bots.json `herdrIdlePollMaxMs`: a bad value must not stop the daemon, so it
+ *  is dropped with a warning and the backend keeps its default cap. */
+function parseHerdrIdlePollMaxMs(raw: unknown, i: number): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const value = normalizeHerdrIdlePollMaxMs(raw);
+  if (value === undefined) {
+    logger.warn(`Bot config [${i}]: herdrIdlePollMaxMs ignored, expected an integer ${MIN_HERDR_IDLE_POLL_MAX_MS}-${MAX_HERDR_IDLE_POLL_MAX_MS}, got ${JSON.stringify(raw)}; using default ${DEFAULT_HERDR_IDLE_POLL_MAX_MS}`);
+  }
+  return value;
+}
+
 function normalizeSummaryRange(raw: unknown): SummaryRangeConfig | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const entry = raw as Record<string, unknown>;
@@ -1551,6 +1566,8 @@ export interface SessionGroupConfig {
 
 
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+  /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
+  internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
   larkAppId: string;
   larkAppSecret: string;
   /** Additive transport selection. Absent and explicit direct are identical. */
@@ -1797,6 +1814,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   promptCache?: PromptCacheConfig;
   /**
+   * Claude Code only: opt-in MCP isolation for this bot. `isolation.strictMcpConfig`
+   * makes the adapter pass `--strict-mcp-config` with an `--mcp-config` allowlist
+   * built from `isolation.allowedMcpServers` plus the botmux gateway server.
+   * Missing on both layers = off. Other CLIs ignore the block.
+   */
+  claudeCode?: ClaudeCodeBotConfig;
+  /**
    * Claude Code only: automatic continuation after a transient model-provider
    * failure for this bot. Each field overrides the machine-wide
    * `providerRecovery` in config.json; unset fields inherit it
@@ -1814,6 +1838,14 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * daemon's idle sweep.
    */
   idleAutoCompact?: IdleAutoCompactConfig;
+  /**
+   * Idle native `/compact` for this bot's sessions. Each field overrides
+   * the machine-wide `dashboard.autoCompact*` fields in config.json;
+   * unset fields inherit them (services/auto-compact-policy.ts).
+   * `maxTokens: 0` or `null` disables a global absolute cap for this bot
+   * without falling back to it. Missing on both layers = off.
+   */
+  autoCompact?: AutoCompactConfig;
   /**
    * Codex App only, explicit opt-in: expose a restricted browser dynamic tool
    * backed by the locally installed Codex Chrome/Edge extension plugin.
@@ -2053,6 +2085,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * specific tabs or workspaces.
    */
   herdr?: HerdrBackendConfig;
+  /**
+   * Cap (ms) of the herdr backend's idle poll backoff, 500–120000. Unset keeps
+   * the 5000 ms default; an invalid value is ignored with a warning. Separate
+   * from `herdr` so it does not depend on placement or `chatTypes`.
+   */
+  herdrIdlePollMaxMs?: number;
 
   /**
    * Configuration for the mojo backend (@byted/mojo headless CLI). Optional
@@ -2518,10 +2556,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Claude Code: a card effort pick reloads the idle session in place (conversation kept)
    *  instead of waiting for the next restart. Default off. */
   claudeEffortApplyNow?: boolean;
-  /** Claude Code: live-card Advisor button typing `/advisor <claudeAdvisorButtonModel>`,
-   *  plus a note once the CLI reports the result. Default off. */
+  /** Claude Code: live-card Advisor picker (follow default / on / off) for that
+   *  session only, never Claude Code's global setting. Default off. */
   claudeAdvisorButton?: boolean;
-  /** Model the Advisor button passes to `/advisor` (one alias or id). Default `opus`. */
+  /** Model the Advisor picker's "on" uses (one alias or id). Default `opus`. */
   claudeAdvisorButtonModel?: string;
   /**
    * Opt-in (default off): prefer the manual session title or the CLI's native
@@ -2715,6 +2753,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * Toggled from the dashboard Bot Defaults tab; persisted via card-prefs-store.
    */
   botToBotSameDir?: boolean;
+  /**
+   * 单个 Bot 的 Bot↔Bot 互@熔断覆盖。字段缺省逐字段回退到全局
+   * config.json `botLoopBreaker`，再回退默认（开启、100 条/30 分钟）。
+   * `enabled:false` 关闭该 Bot 的接收端计数；`limit` 为按发送方隔离的上限。
+   * 关闭只用 enabled，不用 limit:0。Dashboard Bot 设置可配。
+   */
+  botLoopBreaker?: BotLoopBreakerConfig;
   /**
    * 平台团队页是否展示这个 bot. When false, this bot is hidden from the central
    * platform's team roster (人→机器→bot view). Default ON (undefined = shown);
@@ -3242,6 +3287,7 @@ export function registerBot(cfg: BotConfig): BotState {
     cfg.larkTransport?.mode !== 'hosted' && !!normalizeLarkClientAssertionConfig(cfg.clientAssertion),
   );
   const { client, uploadClient } = createRegisteredLarkClients(cfg, openApiBaseUrl);
+  syncHostedOAuthApp(cfg.larkAppId, cfg.larkTransport?.mode === 'hosted');
   const state: BotState = {
     config: cfg,
     nativeSubagentRuntimeState,
@@ -5250,6 +5296,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           return undefined;
         }
       })(),
+      claudeCode: (() => {
+        if (entry.claudeCode === undefined) return undefined;
+        try {
+          return normalizeClaudeCodeBotConfig(entry.claudeCode);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid claudeCode: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
       codexCapacityRecovery: entry.codexCapacityRecovery === true || undefined,
       codexTransientRecovery: entry.codexTransientRecovery === true || undefined,
       suppressDeliveredFinalFailureNotice: entry.suppressDeliveredFinalFailureNotice === true || undefined,
@@ -5285,6 +5343,18 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         } catch (error) {
           logger.warn(
             `[bot-registry:${entry.larkAppId}] ignoring invalid idleAutoCompact: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          return undefined;
+        }
+      })(),
+      autoCompact: (() => {
+        if (entry.autoCompact === undefined) return undefined;
+        try {
+          return normalizeAutoCompactConfig(entry.autoCompact);
+        } catch (error) {
+          logger.warn(
+            `[bot-registry:${entry.larkAppId}] ignoring invalid autoCompact: `
             + `${error instanceof Error ? error.message : String(error)}`,
           );
           return undefined;
@@ -5414,6 +5484,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
+      herdrIdlePollMaxMs: parseHerdrIdlePollMaxMs(entry.herdrIdlePollMaxMs, i),
       mojo: entry.mojo && typeof entry.mojo === 'object' ? entry.mojo : undefined,
       // Positive integer only; ≤0 / non-int / absent → undefined (= no cap).
       maxLiveWorkers: typeof entry.maxLiveWorkers === 'number'
@@ -5656,6 +5727,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       botToBotSameDir: entry.botToBotSameDir === false ? false : undefined,
+      // Per-bot bot↔bot loop breaker override; invalid/garbage block → undefined
+      // (inherit global config.json / built-in defaults).
+      botLoopBreaker: normalizeBotLoopBreakerConfig(entry.botLoopBreaker),
       // 平台团队展示默认 ON：只有显式 false 有意义/落盘（undefined = 展示）。
       showInTeam: entry.showInTeam === false ? false : undefined,
       autoStartOnGroupJoin: entry.autoStartOnGroupJoin === true || undefined,
@@ -5756,6 +5830,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       usageProvider,
       cardFooterExtension,
       budget: budget ?? undefined,
+      // 内部任务协议接入块不在解析层改写：daemon 的 validInternalTaskIngressConfig
+      // 是唯一校验缝，非法 enabled 块要保留到那里触发 warn 并 fail-closed，而不是在此静默丢弃。
+      internalTaskIngress: entry.internalTaskIngress as BotConfig['internalTaskIngress'],
     };
     const nativeSubagentRuntimeStatus: NativeSubagentRuntimeConfigState['status'] =
       entryCliId !== 'traex' || (normalizedNativeSubagentRuntime.ok && !normalizedNativeSubagentRuntime.value)

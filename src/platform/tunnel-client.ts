@@ -28,12 +28,25 @@ export interface PlatformBotInfo {
   specialties?: string[];
   /** 是否有飞书传输身份能被 @（core-only/apiOnly → false）。**自报 → 仅展示、不可信**。 */
   mentionable?: boolean;
+  /** Non-secret hosted state for the platform's one-click enrollment page. */
+  transportMode?: 'direct' | 'hosted';
+  hostedBotId?: string;
 }
 
 /** 平台 team-sync 下发的原始负载（校验/落盘在 platform-team-store）。 */
 export interface PlatformTeamSyncMessage {
   rev: string;
   teams: unknown[];
+}
+
+/** Exact non-secret transport projection sent in register/heartbeat bots[]. */
+export function platformBotTransportInfo(
+  transport: import('../im/lark/hosted/transport-config.js').LarkTransportConfig | undefined,
+): Pick<PlatformBotInfo, 'transportMode' | 'hostedBotId'> {
+  return {
+    transportMode: transport?.mode ?? 'direct',
+    ...(transport?.mode === 'hosted' && transport.hostedBotId ? { hostedBotId: transport.hostedBotId } : {}),
+  };
 }
 
 export interface TunnelClientOptions {
@@ -270,7 +283,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     }, CONTROL_PING_MS);
 
     sock.on('message', (data) => {
-      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; dataEncoding?: string; clientDefaults?: unknown };
+      let msg: { type?: string; streamId?: string; teamId?: string; teamName?: string; rev?: string; teams?: unknown[]; machineId?: string; webhookIdentityKey?: string; hostedLarkIdentityKey?: string; hostedTurnProofKey?: string; dataEncoding?: string; clientDefaults?: unknown };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -284,7 +297,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         registerHostedLarkIdentityKey(sock, {
           machineId: opts.binding.machineId,
           platformUrl: opts.binding.platformUrl,
-        }, msg.hostedLarkIdentityKey);
+        }, msg.hostedLarkIdentityKey, msg.hostedTurnProofKey);
         dataEncoding = msg.dataEncoding === 'base64' ? 'base64' : 'binary';
         // Absent means an older/no-defaults server; an explicit empty value
         // clears platform-owned state. Never merge this into user config.json.

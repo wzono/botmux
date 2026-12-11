@@ -3577,6 +3577,25 @@ export async function restoreActiveSessions(
   quarantinedSessionIds: ReadonlySet<string> = new Set(),
   options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined } = {},
 ): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
+  // Every successful restore, including an empty/fully quarantined snapshot,
+  // completes capacity initialization. Keep this outside the restore body so
+  // a new early return cannot silently leave the durable queue paused. Do not
+  // use finally: a failed reconciliation must never enable queue dispatch.
+  try {
+    const notices = await restoreActiveSessionsBeforeCapacityReady(activeSessions, quarantinedSessionIds, options);
+    resumeExecutionCapacityQueue();
+    return notices;
+  } catch (error) {
+    logger.error(`[capacity] Startup recovery did not complete: ${String(error)}`);
+    throw error;
+  }
+}
+
+async function restoreActiveSessionsBeforeCapacityReady(
+  activeSessions: Map<string, DaemonSession>,
+  quarantinedSessionIds: ReadonlySet<string>,
+  options: { prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined },
+): Promise<Array<XpiSharedCwdStartupNotice | PrincipalLaneStartupNotice> | undefined> {
   const sessions = sessionStore.listSessions();
   for (const session of sessions) setDashboardRestoreFailure(session.sessionId, false);
   for (const session of sessions) {
@@ -4903,7 +4922,6 @@ export async function restoreActiveSessions(
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);
   const startupNotices = [...principalLaneStartupNotices, ...xpiQuarantineNotices];
-  resumeExecutionCapacityQueue();
   return startupNotices.length > 0 ? startupNotices : undefined;
 }
 
@@ -6352,6 +6370,16 @@ export async function executeScheduledTask(
   }
 
   const key = sessionKey(anchor, larkAppId);
+  const freezeScheduledReplyTarget = (selected: DaemonSession): void => {
+    // Receipt-only host delivery requires an exact frozen target for EVERY
+    // scheduled turn, not only a shared-chat banner. Thread scope resolves the
+    // already-selected session anchor; an unshared chat-scope fire stays plain.
+    // Do not add senderOpenId here: gateway caller recovery must remain bound to
+    // the exact scheduledTurnCallers/managed-origin lifetime, not a durable
+    // reply-target fallback after that schedule authority has been retired.
+    beginReplyTargetTurn(selected, sharedTopicRootId, scheduledTurnId);
+    sessionStore.updateSession(selected.session);
+  };
   const settleFollowActiveSession = (): void => {
     if (!followActiveSessionPending) return;
     try {
@@ -6476,10 +6504,7 @@ export async function executeScheduledTask(
           else delete existing.session.deferredScheduleRun.runId;
           sessionStore.updateSession(existing.session);
         }
-        if (sharedTopicRootId) {
-          beginReplyTargetTurn(existing, sharedTopicRootId, scheduledTurnId);
-          sessionStore.updateSession(existing.session);
-        }
+        freezeScheduledReplyTarget(existing);
         const input = buildFollowUpCliInput(firePrompt, existing.session.sessionId, {
           isAdoptMode: false,
           cliId: existing.session.cliLaunchSnapshot?.cliId ?? existing.session.cliId ?? bot.config.cliId,
@@ -6629,10 +6654,7 @@ export async function executeScheduledTask(
       ...(modelOverride.model ? { spawnModelOverride: modelOverride.model } : {}),
     };
     noteTurnStarted(ds, scheduledTurnId);
-    if (sharedTopicRootId) {
-      beginReplyTargetTurn(ds, sharedTopicRootId, scheduledTurnId);
-      sessionStore.updateSession(ds.session);
-    }
+    freezeScheduledReplyTarget(ds);
     ensureSessionWhiteboard(ds);
     // Keep the candidate out of the live registry until authorization succeeds.
     // On rejection there is no worker or activation journal to recover: close

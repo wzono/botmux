@@ -1,6 +1,8 @@
+import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
 import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
+import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
 import type { EvidenceRef, ImprovementCoverage, ImprovementProposal } from '../../services/oncall-improvement/store.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
@@ -13,6 +15,7 @@ import { BYTEDCLI_OPERATION_POLICY_SCHEMA, BYTEDCLI_OPERATION_POLICY_STATUS_SCHE
 import { bytedcliCustomCommandMatches } from '../../core/bytedcli-custom-commands.js';
 import {bytedcliDeclaredEffectSummary} from '../../core/bytedcli-command-declaration.js';
 import { bytecloudBrokerEnabled } from '../../core/identity-policy.js';
+import { buildBotLoopBreakerPatch } from '../../core/bot-loop-breaker-config.js';
 import { larkBotDocumentDeliveryEnabled } from '../../core/lark-document-delivery-policy.js';
 import { BytedcliCommandRuleEditor } from './bytedcli-command-rule-editor.js';
 import { BotProfileRequestContext } from './wecom-bot-config.js';
@@ -2126,7 +2129,7 @@ export function BotDefaultsCard(props: {
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
-              <CrossBotSection bot={bot} putCardPref={putCardPref} />
+              <CrossBotSection bot={bot} patchBot={patchBot} putCardPref={putCardPref} />
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('session-cap')}><SessionCapSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('execution-concurrency')}><ExecutionConcurrencySection bot={bot} patchBot={patchBot} /></section>
@@ -5092,6 +5095,7 @@ export function BotAgentSection(props: {
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
     setSkillValue(skillInjectionResolved(bot));
+    ttadkAutoDefaultOwnerRef.current = null;
   }, [
     bot.agentSelectionKey,
     bot.cliId,
@@ -5119,7 +5123,7 @@ export function BotAgentSection(props: {
   const availabilityStatus = useCliAvailability(cliKey, option, isWecomSource(bot)?undefined:bot.larkAppId, cliAvailabilityRevision(bot),undefined,isWecomSource(bot)&&bot.providerBotId?{provider:'wecom',id:bot.providerBotId}:undefined);
   const suggestions = modelSuggestionsForOption(option, cliState);
   const modelDisabledByCli = option?.gateway === 'ttadk' && option.acceptsModel === false;
-  // live 探测当前 CLI 的可用模型（ttadk 网关项保持现状，只用静态建议列表）。
+  // live 探测当前支持模型选择的 CLI。
   const [detectedModels, setDetectedModels] = useState<Awaited<ReturnType<typeof fetchDetectedModels>>>(null);
   const [detectingModels, setDetectingModels] = useState(false);
   // True once the probe for the current CLI/bot row has answered (or failed).
@@ -5132,6 +5136,13 @@ export function BotAgentSection(props: {
   // response resolves first); every probe captures its generation and its
   // .then/.finally only apply while it is still current.
   const catalogGenerationRef = useRef(0);
+  // CLI key that owns the current auto-filled TTADK default. Only an actual
+  // automatic fill sets this; saved, cloned and manually edited values are unowned.
+  const ttadkAutoDefaultOwnerRef = useRef<string | null>(null);
+  const updateModel = (next: string) => {
+    ttadkAutoDefaultOwnerRef.current = null;
+    setModel(next);
+  };
   useEffect(() => {
     const current = autoDraftRef.current;
     let settings = current.modelSettings;
@@ -5145,7 +5156,7 @@ export function BotAgentSection(props: {
   }, [detectedModels]);
   useEffect(() => {
     const generation = ++catalogGenerationRef.current;
-    if (option?.gateway === 'ttadk') {
+    if (modelDisabledByCli) {
       setDetectedModels(null);
       setDetectingModels(false);
       setModelCatalogSettled(true);
@@ -5164,6 +5175,11 @@ export function BotAgentSection(props: {
         .then(result => {
           if (stale || catalogGenerationRef.current !== currentGeneration) return;
           setDetectedModels(result);
+          if (option?.gateway === 'ttadk' && option.acceptsModel !== false
+            && result?.source === 'live' && result.defaultModel && ttadkAutoDefaultOwnerRef.current === cliKey) {
+            const liveDefault = result.defaultModel;
+            setModel(current => ttadkAutoDefaultOwnerRef.current === cliKey ? liveDefault : current);
+          }
           // Resolve only from the response for this exact runtime, not from
           // the previous CLI's catalog while a replacement probe is loading.
           if (selectedAgentCliId(cliKey) === 'doubao' && !customLauncherMode && result?.source === 'live') {
@@ -5180,7 +5196,7 @@ export function BotAgentSection(props: {
     return () => { stale = true; cancel(); };
     // Runtime/path/env-policy/env edits save into the bot row first. A new row
     // identity is the probe revision; env values themselves stay write-only.
-  }, [cliKey, bot, customLauncherMode]);
+  }, [cliKey, bot, customLauncherMode, modelDisabledByCli]);
   // Fetch DSH profile list when dsh is selected.
   useEffect(() => {
     if (cliKey !== 'dsh') return;
@@ -5245,11 +5261,23 @@ export function BotAgentSection(props: {
     const isTtadk = nextOption?.gateway === 'ttadk';
     const acceptsModel = isTtadk && nextOption.acceptsModel !== false;
     if (isTtadk && !acceptsModel) {
+      ttadkAutoDefaultOwnerRef.current = null;
       setModel('');
     } else if (acceptsModel) {
-      setModel(current => current.trim() ? current : cliState.ttadkModelDefault);
+      const hadAutoDefault = ttadkAutoDefaultOwnerRef.current !== null;
+      if (hadAutoDefault && nextKey !== previousKey) {
+        // Transfer ownership to the new tool: its static placeholder is only a
+        // seed until that tool's own live catalogue answers.
+        ttadkAutoDefaultOwnerRef.current = nextKey;
+        setModel(cliState.ttadkModelDefault);
+      } else if (!model.trim()) {
+        ttadkAutoDefaultOwnerRef.current = nextKey;
+        setModel(cliState.ttadkModelDefault);
+      }
     } else {
-      setModel(current => current.trim() === cliState.ttadkModelDefault ? '' : current);
+      const hadAutoDefault = ttadkAutoDefaultOwnerRef.current !== null;
+      ttadkAutoDefaultOwnerRef.current = null;
+      if (hadAutoDefault) setModel('');
     }
     if (!isBackendVariantCliId(selectedAgentCliId(nextKey))) {
       setModelBackendVariant('');
@@ -5912,7 +5940,7 @@ export function BotAgentSection(props: {
   </>);
   if (props.commonOnly) return <BotSettingSection title={tr('botDefaults.sectionAgent')}>
     {launcherCliField}{launcherControls}
-    <BotModelField value={model} onChange={setModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
+    <BotModelField value={model} onChange={updateModel} options={modelCandidates} modelLabels={modelLabels} disabled={agentBusy || modelDisabledByCli}
       dataInput="agentModel" ariaLabel={tr('botDefaults.agentModel')} defaultLabel={tr('botDefaults.modelPickerDefault')}
       customLabel={tr('botDefaults.modelPickerCustom')} includeDefault menuClassName="bd-field-menu"
       strictCatalogue={detectedModels?.claudePickerReplace === true} />
@@ -6043,7 +6071,7 @@ export function BotAgentSection(props: {
             <BotModelField
               key={cliKey}
               value={model}
-              onChange={setModel}
+              onChange={updateModel}
               options={autoModelEnabled && selectedCliId === 'traex' ? ['auto', ...modelCandidates] : modelCandidates}
               modelLabels={modelLabels}
               disabled={agentBusy || modelDisabledByCli || (selectedCliId === 'traex' && autoModelEnabled)}
@@ -6551,6 +6579,7 @@ interface ImprovementView {
   config: OncallSelfImprovementConfig | null;
   available: boolean;
   botCliEligible?: boolean;
+  botCliUnavailableReason?: string;
   readiness: ImprovementReadiness | null;
   nextAt: number | null;
   diagnostics?: AuthorizationDiagnostics;
@@ -6560,6 +6589,7 @@ interface ImprovementView {
   run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
     progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
   runHasProposal?: boolean;
+  resultDelivery?: { blocked: number; retired: number; unconfirmed: number };
   nextCursor?: string;
   cursorExpired?: boolean;
   proposals: Array<{
@@ -6637,12 +6667,12 @@ function runningLabel(tr: (key: string, vars?: Record<string, string | number>) 
 
 const improvementRunErrorLabels = {
   isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
-  isolated_cli_native_required: 'botDefaults.oncallImproveRunError.isolated_cli_native_required',
   isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
   isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
   isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
   isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
   isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
+  analyzer_timeout: 'botDefaults.oncallImproveRunError.analyzer_timeout',
   analyzer_unsupported: 'botDefaults.oncallImproveRunError.analyzer_unsupported',
   analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
   model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
@@ -6669,7 +6699,6 @@ const improvementRunErrorLabels = {
 
 const isolatedCliRunErrors = new Set([
   'isolated_cli_unsupported',
-  'isolated_cli_native_required',
   'isolated_cli_no_tool_mode_unverified',
   'isolated_cli_unavailable',
   'isolated_cli_login_required',
@@ -6684,6 +6713,7 @@ function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string)
 
 function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
   const code = error?.trim() || 'run_failed';
+  if (isCurrentBotCliFailure(code)) return tr(`botDefaults.oncallImproveRunError.${code}`);
   const key = improvementRunErrorLabels[code as keyof typeof improvementRunErrorLabels];
   return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
 }
@@ -6772,6 +6802,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
   onSummary?(value: OncallSummaryState | undefined): void;
 }) {
   const tr = useT();
+  const analyzerReasonId = useId();
   const sendJson = useContext(BotProfileRequestContext);
   const url = `/api/bots/${encodeURIComponent(bot.larkAppId)}/oncall-self-improvement`;
   const [browser] = useState(oncallBrowserId);
@@ -6901,6 +6932,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         patchBot(bot.larkAppId, { oncallSelfImprovement: result.body.config });
         setNotice(tr('botDefaults.oncallImproveSaved'));
       }
+      if (command === 'retry-result-delivery' && Array.isArray(result.body?.proposals)) setView(result.body);
       if (command === 'check' || command === 'authorize' || command === 'oauth-callback' || command === 'repair-permissions') updateAuthorization();
       if (command === 'oauth-callback') {
         setCallbackUrl('');
@@ -7078,7 +7110,7 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
     : latestRun?.date ?? '';
   const canSwitchToHttp = Boolean(
     latestRun?.state === 'failed'
-    && isolatedCliRunErrors.has(latestRun.error ?? '')
+    && (isolatedCliRunErrors.has(latestRun.error ?? '') || isCurrentBotCliFailure(latestRun.error ?? ''))
     && (draft.analyzer.kind === 'isolated-cli' || draft.analyzer.kind === 'bot-cli'),
   );
   const run = () => { const key = manualKey ?? oncallRequestId(); setManualKey(key); void action('run', { key }); };
@@ -7288,7 +7320,10 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </section>
       <details className="oncall-v2-advanced" open={advancedOpen} onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
-        <summary><strong>{tV2('Advanced')}</strong><small>{tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}</small></summary>
+        <summary><strong>{tV2('Advanced')}</strong><small>
+          {tV2('AdvancedSummary', { zone: draft.timezone, analyzer: analyzerLabel })}
+          {draft.expansion && ` · ${tV2('ExpansionSelection')}`}
+        </small></summary>
         <div className="oncall-v2-review-prompt">
           <label><FieldTitle>{tV2('ReviewPrompt')}</FieldTitle>
             <textarea rows={7} maxLength={MAX_ONCALL_REVIEW_PROMPT_CHARS} value={draft.reviewPrompt ?? DEFAULT_ONCALL_REVIEW_PROMPT}
@@ -7305,7 +7340,8 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
             <input value={draft.timezone} list="oncall-improvement-timezones" disabled={disabled} onChange={event => setDraft({ ...draft, timezone: event.currentTarget.value })} /></label>
           <datalist id="oncall-improvement-timezones">{Array.from(new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])).map(zone => <option key={zone} value={zone} />)}</datalist>
           <label><FieldTitle>{tr('botDefaults.oncallImproveAnalyzer')}</FieldTitle>
-            <select value={draft.analyzer.kind} disabled={disabled} onChange={event => {
+            <select value={draft.analyzer.kind} disabled={disabled}
+              aria-describedby={view?.botCliUnavailableReason ? analyzerReasonId : undefined} onChange={event => {
               const kind = event.currentTarget.value;
               setDraft({ ...draft, analyzer: kind === 'isolated-cli' ? { kind: 'isolated-cli' }
                 : kind === 'bot-cli' ? { kind: 'bot-cli', scope: 'current-bot' }
@@ -7318,7 +7354,11 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
               </option>}
               <option value="openai-compatible">{tr('botDefaults.oncallImproveHttp')}</option>
             </select>
-            {draft.analyzer.kind === 'bot-cli' && <small>{tr('botDefaults.oncallImproveCurrentBotCliHelp')}</small>}
+            {view?.botCliUnavailableReason
+              ? <small id={analyzerReasonId} className="oncall-cli-unavailable-reason">
+                {formatImprovementRunError(tr, view.botCliUnavailableReason)}
+              </small>
+              : draft.analyzer.kind === 'bot-cli' && <small>{tr('botDefaults.oncallImproveCurrentBotCliHelp')}</small>}
           </label>
         </div>
         {draft.analyzer.kind === 'openai-compatible' && <div className="oncall-improve-fields">
@@ -7352,6 +7392,17 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
         </div>
       </footer>
     </section>}
+    {!!view?.resultDelivery?.blocked && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultRetrying', { count: view.resultDelivery.blocked })}
+    </p>}
+    {!!view?.resultDelivery?.retired && <div className="oncall-v2-inline">
+      <p className="bd-section-note" role="status">{tr('botDefaults.oncallImproveResultBlocked', { count: view.resultDelivery.retired })}</p>
+      <button type="button" className="btn-sm" disabled={disabled}
+        onClick={() => void action('retry-result-delivery')}>{tr('botDefaults.oncallImproveRetryResultDelivery')}</button>
+    </div>}
+    {!!view?.resultDelivery?.unconfirmed && <p className="bd-section-note" role="status">
+      {tr('botDefaults.oncallImproveResultUnconfirmed', { count: view.resultDelivery.unconfirmed })}
+    </p>}
     {showRunStatusCard && latestRun && (latestRun.state === 'failed' ? (
       <section className="oncall-v2-auth is-warn" data-oncall-run-status="failed" role="status">
         <div className="oncall-v2-bar">
@@ -7399,6 +7450,12 @@ export function OncallImprovementSection({ bot, patchBot, active, onSummary }: {
               : tr('botDefaults.oncallImproveRunSupersededHint')}
           </span>
         </div>
+        {latestRun.coverage?.expansionDirectory && latestRun.coverage.expansionDirectory.shown < latestRun.coverage.expansionDirectory.active
+          && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', latestRun.coverage.expansionDirectory)}</p>}
+        {latestRun.coverage?.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+        {latestRun.coverage?.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+          {[chat.name || chat.chatId, improvementCoverageGapReason(chat.reason, ui.locale === 'en')].filter(Boolean).join(' · ')}
+        </p>)}
       </section>
     ))}
     {activeProposal ? <OncallV2Proposals view={view!} disabled={disabled} working={working} selected={selected} setSelected={setSelected}
@@ -7443,8 +7500,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
       {proposal.dropped?.length ? <p className="bd-section-note" data-oncall-dropped>
         {tr('botDefaults.oncallImproveDropped', { count: proposal.dropped.length,
           detail: proposal.dropped.map(item => `${item.targetId}（${formatImprovementRunError(tr, item.reason)}）`).join('；') })}</p> : null}
-      {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>{chat.chatId} {chat.reason}</p>)}
+      {proposal.coverage.chatsSkipped.map((chat, index) => <p className="bd-section-note" key={index}>
+        {chat.reason === 'expansion_selection_unavailable' ? tr('botDefaults.oncallImproveDirectorySelectionFailed') : `${chat.chatId} ${chat.reason}`}
+      </p>)}
       {proposal.coverage.truncated && <p className="bd-section-note">{tr('botDefaults.oncallImproveCapped')}</p>}
+      {proposal.coverage.expansionDirectory && proposal.coverage.expansionDirectory.shown < proposal.coverage.expansionDirectory.active
+        && <p className="bd-section-note">{tr('botDefaults.oncallImproveDirectoryTruncated', proposal.coverage.expansionDirectory)}</p>}
       {proposal.edits.map(edit => {
         const key = `${proposal.id}:${edit.targetId}`;
         const lines = edit.diff.split('\n');
@@ -11321,7 +11382,7 @@ export function LocalAddressSection(props: { bot: BotDefaultsRow; patchBot: Patc
   );
 }
 
-function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
+function CrossBotSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const [sameDir, setSameDir] = useState(props.bot.botToBotSameDir !== false);
   const toSerialChoice = (v: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
@@ -11391,8 +11452,121 @@ function CrossBotSection(props: { bot: BotDefaultsRow; putCardPref(patch: CardPr
           />
         </div>
       </div>
+      <BotLoopBreakerControl bot={props.bot} patchBot={props.patchBot} />
       <div className="actions"><StatusSpan status={status} attr={{ 'data-crossbot-status': '' }} /></div>
     </section>
+  );
+}
+
+type LoopChoice = 'inherit' | 'on' | 'off';
+
+function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const globalDefault = props.bot.botLoopBreakerDefault ?? { enabled: true, limit: 100 };
+  const override = props.bot.botLoopBreaker ?? null;
+  const choiceFromOverride = (v?: boolean): LoopChoice => (v === true ? 'on' : v === false ? 'off' : 'inherit');
+  const [choice, setChoice] = useState<LoopChoice>(choiceFromOverride(override?.enabled));
+  // 留空 = 跟随全局上限；显式数字才是本 Bot 覆盖。
+  const [limitDraft, setLimitDraft] = useState(
+    typeof override?.limit === 'number' ? String(override.limit) : '',
+  );
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setChoice(choiceFromOverride(props.bot.botLoopBreaker?.enabled));
+    setLimitDraft(typeof props.bot.botLoopBreaker?.limit === 'number'
+      ? String(props.bot.botLoopBreaker.limit) : '');
+  }, [props.bot.botLoopBreaker]);
+
+  const buildBlock = buildBotLoopBreakerPatch;
+
+  async function persist(nextChoice: LoopChoice, draft: string): Promise<void> {
+    const block = buildBlock(nextChoice, draft);
+    setBusy(true);
+    try {
+      const res = await sendJson(
+        'PUT',
+        `/api/bots/${encodeURIComponent(props.bot.larkAppId)}/bot-loop-breaker`,
+        { botLoopBreaker: block },
+      );
+      if (!res.ok) throw new Error((res.body as { error?: string })?.error ?? `HTTP ${res.status}`);
+      props.patchBot(props.bot.larkAppId, { botLoopBreaker: block });
+      setStatus({ text: tr('botDefaults.cardPrefSaved'), ok: true });
+    } catch (err) {
+      setStatus({ text: err instanceof Error ? err.message : String(err), ok: false });
+      // 失败回滚到服务端当前值。
+      setChoice(choiceFromOverride(props.bot.botLoopBreaker?.enabled));
+      setLimitDraft(typeof props.bot.botLoopBreaker?.limit === 'number'
+        ? String(props.bot.botLoopBreaker.limit) : '');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const parsedLimit = Number(limitDraft);
+  const limitValid = limitDraft.trim() === ''
+    || (Number.isSafeInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 10_000);
+  const globalState = tr(globalDefault.enabled ? 'botDefaults.botLoopBreakerStateOn' : 'botDefaults.botLoopBreakerStateOff');
+  const options: DropdownFieldOption<LoopChoice>[] = [
+    { value: 'inherit', label: tr('botDefaults.botLoopBreakerInherit', { state: globalState }) },
+    { value: 'on', label: tr('botDefaults.botLoopBreakerOn') },
+    { value: 'off', label: tr('botDefaults.botLoopBreakerOff') },
+  ];
+
+  return (
+    <div className="bd-row" style={{ marginTop: 10 }}>
+      <div className="bd-field">
+        <FieldTitle help={tr('botDefaults.botLoopBreakerHelp')}>{tr('botDefaults.botLoopBreaker')}</FieldTitle>
+        <DropdownField
+          dataInput="botLoopBreakerEnabled"
+          ariaLabel={tr('botDefaults.botLoopBreakerEnabled')}
+          value={choice}
+          disabled={busy}
+          options={options}
+          onChange={next => {
+            setChoice(next);
+            void persist(next, limitDraft);
+          }}
+        />
+        <div style={{ marginTop: 6 }}>
+          <FieldTitle help={tr('botDefaults.botLoopBreakerLimitHelp')}>{tr('botDefaults.botLoopBreakerLimit')}</FieldTitle>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+            <input
+              type="number"
+              min={1}
+              max={10000}
+              step={1}
+              inputMode="numeric"
+              className="settings-text-input"
+              style={{ width: 110 }}
+              aria-label={tr('botDefaults.botLoopBreakerLimit')}
+              placeholder={String(globalDefault.limit)}
+              value={limitDraft}
+              disabled={busy || choice === 'off'}
+              onChange={e => setLimitDraft(e.currentTarget.value)}
+              onBlur={() => {
+                if (!limitValid) {
+                  setLimitDraft(typeof override?.limit === 'number' ? String(override.limit) : '');
+                  return;
+                }
+                const next = buildBlock(choice, limitDraft);
+                const current = buildBlock(choice, typeof override?.limit === 'number' ? String(override.limit) : '');
+                if (JSON.stringify(next) !== JSON.stringify(current)) void persist(choice, limitDraft);
+              }}
+              onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+            />
+            <span className="bd-section-note">{tr('botDefaults.botLoopBreakerUnit')}</span>
+            {override ? (
+              <button type="button" className="bd-btn" disabled={busy} onClick={() => { setChoice('inherit'); setLimitDraft(''); void persist('inherit', ''); }}>
+                {tr('botDefaults.botLoopBreakerReset')}
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <StatusSpan status={status} />
+      </div>
+    </div>
   );
 }
 
@@ -12001,6 +12175,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedBoardCardKey = JSON.stringify(savedForm.boardCard ?? {});
   const [closeHints, setCloseHints] = useState(savedForm.closeHints);
   const [taskHints, setTaskHints] = useState(savedForm.taskHints);
+  const [boardSyncHook, setBoardSyncHook] = useState(savedForm.boardSyncHook);
   const [guideMode, setGuideMode] = useState<StewardGuideMode>(savedForm.guideMode);
   const [guideText, setGuideText] = useState(savedForm.guideText);
   const [varRows, setVarRows] = useState(() => Object.entries(savedForm.vars ?? {}));
@@ -12032,6 +12207,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   useEffect(() => { setBoardCard(JSON.parse(savedBoardCardKey)); }, [appId, savedBoardCardKey]);
   useEffect(() => { setCloseHints(savedForm.closeHints); }, [appId, savedForm.closeHints]);
   useEffect(() => { setTaskHints(savedForm.taskHints); }, [appId, savedForm.taskHints]);
+  useEffect(() => { setBoardSyncHook(savedForm.boardSyncHook); }, [appId, savedForm.boardSyncHook]);
   useEffect(() => {
     setGuideMode(savedForm.guideMode);
     setGuideText(savedForm.guideText);
@@ -12133,6 +12309,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
     const previous = taskHints;
     setTaskHints(on);
     void save({ ...savedForm, taskHints: on }, setStatus, () => setTaskHints(previous));
+  }
+  function toggleBoardSyncHook(on: boolean) {
+    const previous = boardSyncHook;
+    setBoardSyncHook(on);
+    void save({ ...savedForm, boardSyncHook: on }, setStatus, () => setBoardSyncHook(previous));
   }
 
   function changeChat(next: string): void {
@@ -12394,6 +12575,14 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             title={tr('botDefaults.stewardTaskHints')}
             help={tr('botDefaults.stewardTaskHintsHelp')}
             onChange={toggleTaskHints}
+          />
+          <ToggleRow
+            checked={boardSyncHook}
+            disabled={busy}
+            dataAction="toggle-steward-board-sync-hook"
+            title={tr('botDefaults.stewardBoardSyncHook')}
+            help={tr('botDefaults.stewardBoardSyncHookHelp')}
+            onChange={toggleBoardSyncHook}
           />
           <div className="bd-row bd-steward-guide">
             <div className="bd-field">

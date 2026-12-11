@@ -165,6 +165,11 @@ export interface DaemonSession {
    *  prompt is on its way to the worker; that one is cleared by its owner.
    *  Read by liveSessionAtTurnBoundary before the daemon types anything of
    *  its own. In-memory only. */
+  /** Launch key (`off` / `on:<model>` / `default`) of the saved Advisor choice
+   *  whose one in-place reload was already requested (core/claude-advisor-apply.ts).
+   *  A new pick, or the pending one picked again, clears it. In-memory only:
+   *  after a daemon restart a still-pending choice gets one reload again. */
+  claudeAdvisorReloadRequested?: string;
   rawInputFence?: {
     /** `cliReadyGeneration` when the input was handed to the worker. */
     readyGeneration: number;
@@ -595,6 +600,7 @@ export interface DaemonSession {
   remoteFollowUpQueued?: { turnId: string };
   /** Last elapsed/stage card patch timestamp for throttling. */
   remoteElapsedPatchedAt?: number;
+  localActivityPatchedAt?: number;
   /** Set on sessions restored after a daemon restart: suppresses the automatic
    *  card post/patch from the recovery re-fork so a restart stays silent in the
    *  group (the owner gets a private DM summary instead). Cleared on the first
@@ -749,6 +755,9 @@ export interface DaemonSession {
    * generation change: it grants no authority, it only lets the screenshot
    * fence reject a frame from an older attempt of the same turn. In-memory. */
   turnDispatchAttemptHighWater?: { turnId: string; dispatchAttempt: number };
+  /** Exact authenticated hosted interaction for each live turn. Opaque refs only;
+   * proof/grant material stays in HostedTurnProvenanceStore. In-memory only. */
+  hostedTurnSourceRefs?: Map<string, string>;
   lastScreenContent?: string;    // last screen_update content — used to freeze card at idle
   lastScreenStatus?: StreamStatus;  // last screen_update status
   /** 最近一次忙碌 screen_update 绑定的实际执行回合及其 worker 代际（内存态）。
@@ -1241,6 +1250,18 @@ export interface DaemonSession {
   quotaFallbackAttemptToken?: string;
   /** A same-bot quota fallback chain switch is in flight. In-memory only. */
   quotaFallbackChainSwitching?: boolean;
+  /** Per-attempt handle for the in-flight same-bot quota fallback chain switch,
+   *  used to cancel before the commit point without releasing the in-flight
+   *  ownership latch early. In-memory only. */
+  quotaFallbackChainSwitch?: {
+    sourceTurnId: string;
+    worker: ChildProcess;
+    cancelled: boolean;
+    committed: boolean;
+  };
+  /** Inbound `/stop` message id that pre-cancelled an in-flight quota fallback
+   *  switch before admission, consumed when `handleCommand('/stop')` replies. */
+  quotaFallbackChainSwitchCancelledMessageId?: string;
   /** Latest swallowed limit episode's guarded fallback, settled if the switch declines. */
   quotaFallbackChainSwitchFallThrough?: () => void;
   /** Same-CLI retries spent on one logical turn's transient rate limits before
@@ -1466,6 +1487,11 @@ export interface DaemonSession {
    *  first. Prompt-context claims evaluate them together with the managed
    *  origin and only consume a globally unique match. */
   typeAheadPromptTurnIds?: string[];
+  /** Live type-ahead turns whose prompt-context sidecar has already been
+   *  claimed by the CLI's UserPromptSubmit hook. Kept separate from unclaimed
+   *  claim candidates so hook claim never drops a pending `type_ahead_delivered`
+   *  receipt or reverts the card's Steer/Queued projection back to Pending. */
+  typeAheadClaimedTurnIds?: Set<string>;
   /** Current physical write identity per queued turn. A new pre-write token
    * invalidates the previous token's delivery receipt, even for the same turn. */
   typeAheadWriteIdByTurnId?: Map<string, string>;

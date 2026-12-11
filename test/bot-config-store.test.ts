@@ -1300,6 +1300,34 @@ describe('bot-config store', () => {
     expect(readConfig().idleAutoCompact).toBeUndefined();
   });
 
+  it('stores a per-bot autoCompact cap, survives a reload, rejects bad values and unsets', async () => {
+    const { store, registry } = await loaded();
+    const spec = store.findConfigField('autoCompact')!;
+    expect(spec).toMatchObject({ kind: 'json', effect: 'immediate', clearable: true });
+    const value = { enabled: true, threshold: 60, maxTokens: 120_000 };
+    const parsed = store.coerceConfigValue(spec, JSON.stringify(value));
+    expect(parsed).toEqual({ ok: true, value });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(await store.applyConfigField('app_default', spec, parsed.value)).toMatchObject({ ok: true });
+    expect(registry.getBot('app_default').config.autoCompact).toEqual(value);
+    expect(readConfig().autoCompact).toEqual(value);
+    const cold = await freshModules();
+    cold.registry.loadBotConfigs().forEach((c: any) => cold.registry.registerBot(c));
+    expect(cold.registry.getBot('app_default').config.autoCompact).toEqual(value);
+    // 0/null are explicit disable markers and must survive coercion.
+    for (const marker of [0, null]) {
+      const marked = store.coerceConfigValue(spec, JSON.stringify({ maxTokens: marker }));
+      expect(marked).toEqual({ ok: true, value: { maxTokens: marker } });
+    }
+    for (const badValue of [{ threshold: 0 }, { threshold: 101 }, { maxTokens: -1 }, { maxTokens: 1.5 }, { enabled: 'yes' }, { unknown: 1 }]) {
+      const bad = store.coerceConfigValue(spec, JSON.stringify(badValue));
+      expect(bad.ok).toBe(false);
+      if (!bad.ok) expect(bad.reason).toMatch(/^invalid_auto_compact: /);
+    }
+    expect(await store.applyConfigField('app_default', spec, null)).toMatchObject({ ok: true });
+    expect(readConfig().autoCompact).toBeUndefined();
+  });
+
   it('keeps CLI progress notices and prompt-cache configuration independent across reload and unset', async () => {
     const { store } = await loaded();
     const noticeSpec = store.findConfigField('noProgressNotify')!;
@@ -2287,6 +2315,40 @@ describe('bot-config store', () => {
     expect(unset.ok).toBe(true);
     expect(readConfig().cardActionAckTimeoutMs).toBeUndefined();
     expect(registry.getBot('app_default').config.cardActionAckTimeoutMs).toBeUndefined();
+  });
+
+  it('herdrIdlePollMaxMs enforces its range and applies from the next session', async () => {
+    const { registry, store } = await loaded();
+    const spec = store.findConfigField('herdrIdlePollMaxMs')!;
+    expect(spec).toMatchObject({
+      kind: 'number',
+      effect: 'next-session',
+      clearable: true,
+      min: 500,
+      max: 120_000,
+    });
+    expect(store.coerceConfigValue(spec, 500)).toEqual({ ok: true, value: 500 });
+    expect(store.coerceConfigValue(spec, '30000')).toEqual({ ok: true, value: 30_000 });
+    expect(store.coerceConfigValue(spec, 499)).toEqual({ ok: false, reason: 'invalid_number' });
+    expect(store.coerceConfigValue(spec, 120_001)).toEqual({ ok: false, reason: 'invalid_number' });
+    expect(store.coerceConfigValue(spec, 1_000.5)).toEqual({ ok: false, reason: 'invalid_number' });
+
+    const set = await store.applyConfigField('app_default', spec, 30_000);
+    expect(set).toMatchObject({ ok: true, newText: '30000', effect: 'next-session' });
+    expect(readConfig().herdrIdlePollMaxMs).toBe(30_000);
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBe(30_000);
+
+    const unset = await store.applyConfigField('app_default', spec, null);
+    expect(unset.ok).toBe(true);
+    expect(readConfig().herdrIdlePollMaxMs).toBeUndefined();
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBeUndefined();
+  });
+
+  it('drops an out-of-range herdrIdlePollMaxMs from bots.json with a warning instead of failing to load', async () => {
+    const { registry } = await loaded({ herdrIdlePollMaxMs: 50 });
+    expect(registry.getBot('app_default').config.herdrIdlePollMaxMs).toBeUndefined();
+    const { registry: valid } = await loaded({ herdrIdlePollMaxMs: 60_000 });
+    expect(valid.getBot('app_default').config.herdrIdlePollMaxMs).toBe(60_000);
   });
 
   it('session owner reminder config round-trips and hot-updates the registered Bot', async () => {

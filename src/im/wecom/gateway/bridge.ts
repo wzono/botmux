@@ -62,11 +62,38 @@ export interface WecomInflightMediaAdmission {
   stopKey?: string;
 }
 
+/** A peer's group hand-over being taken off the lane before its task exists (see WecomBridge.mentionAdmissions). */
+export interface WecomInflightMentionAdmission {
+  userId: string;
+  chatType: string;
+  conversationId: string;
+  /** What the request id's durable receipt is checked against (bridge/peer.ts acceptMention). */
+  receipt: { hash: string; sourceId: string; sourceUser: string };
+  /** Key of the `/stop` message that cancelled this admission, once one did. */
+  stopKey?: string;
+}
+
 export class WecomBridge {
   state: State;
   readonly reminders: WecomReminderController;
   /** Per route, the repositories its latest bare `/repo` listed: what `/repo <n>` picks from. Memory only. */
   readonly repoListings = new Map<string, WecomRepository[]>();
+  /**
+   * Group hand-overs a peer asked for that are being taken now, by request id
+   * (bridge/peer.ts acceptMention). Such an admission runs off the lane and may
+   * be parked in repository selection before its task exists; a `/stop` in that
+   * window has no task to set `stopRequested` on, so the off-lane stop fast path
+   * marks the matching admissions instead, and acceptMention cancels itself
+   * when it wakes marked. Matched on the stable chat+user tuple, not the
+   * mode/epoch-derived route, so a session-mode switch during the wait cannot
+   * separate the two sides. An entry lives only while its admission does.
+   * Memory only: the durable cancelled receipt covers replays.
+   */
+  readonly mentionAdmissions = new Map<string, WecomInflightMentionAdmission>();
+  /** Keys of the `/stop` messages that cancelled a peer's hand-over before its
+   *  task existed: the same `/stop` in the lane says so. Removed when that
+   *  `/stop` settles in the lane, whichever command answered it. Memory only. */
+  readonly stopCancelledMentions = new Set<string>();
   poisoned = false;
   halted = false;
   /** The lane network-bound work runs on, one task at a time (bridge/state-store.ts enqueue). */
@@ -317,6 +344,18 @@ export class WecomBridge {
 
   localPeerIds(): string[] {
     return peer.localPeerIds.call(this);
+  }
+
+  selfDisplayName(): string | undefined {
+    return peer.selfDisplayName.call(this);
+  }
+
+  mentionablePeers(): Array<{ id: string; name: string }> {
+    return peer.mentionablePeers.call(this);
+  }
+
+  mentionTargets(): Array<{ id: string; name: string }> {
+    return peer.mentionTargets.call(this);
   }
 
   sendPeer(peerId: string, body: NativePeerRequest): Promise<Record<string, unknown>> {

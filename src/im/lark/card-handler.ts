@@ -8,11 +8,14 @@ import { modelPinText } from '../../core/model-pin.js';
 import { resolveSessionModelPinView } from '../../core/session-model.js';
 import { sessionContractPrimary } from '../../core/session-contract-primary.js';
 import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
+import { rememberHostedTurnSource } from '../../core/hosted-turn-provenance.js';
+import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
-import { canSaveClaudeSessionSettings, sessionUsesClaudeCode, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
+import { canSaveClaudeSessionSettings, claudeAdvisorControl, sessionUsesClaudeCode, setSessionClaudeAdvisor, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
+import { applyPendingClaudeAdvisor, forgetClaudeAdvisorApplyAttempt } from '../../core/claude-advisor-apply.js';
 /**
  * Lark card action handler — processes button clicks and dropdown selections
  * from Feishu interactive cards.
@@ -49,6 +52,7 @@ import { messageMentionsBot } from './message-parser.js';
 import { validateModelPin } from '../../core/model-pin.js';
 import { canOperate, canTalk, canRunDaemonCommand, humanCanRunDaemonCommand } from './event-dispatcher.js';
 import { isBotAdmin } from './grant-owner.js';
+import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
 import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, resolveUserUnionId as defaultResolveUserUnionId } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
@@ -115,7 +119,7 @@ import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { readClaudeReplaceCatalogue } from '../../adapters/cli/claude-model-catalog.js';
 import { modelCatalogProbeContext } from '../../dashboard/model-catalog-request.js';
 import { sessionCardSandboxMode } from '../../adapters/cli/sandbox-mode.js';
-import { buildClosedSessionCard } from '../../core/closed-session-card.js';
+import { buildClosedSessionCard, buildClosedSessionCardAsync } from '../../core/closed-session-card.js';
 import { cleanupSessionWorktree } from '../../core/session-worktree-cleanup.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION, handleSessionWorktreeCleanupAction } from './session-worktree-cleanup-card.js';
 import { recordCreatedWorktree } from '../../services/botmux-worktree-store.js';
@@ -131,6 +135,7 @@ import { retryCooldownRemaining, markRetryAttempt } from '../../services/failed-
 import { holdPurgeClickRollback } from '../../services/image-purge-recovery.js';
 import { buildTurnContinuePrompt } from '../../services/turn-failure-notice.js';
 import { AutoWorktreeFailClosedError } from '../../services/default-worktree.js';
+import { attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
 import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-store.js';
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
 import { cliHasNoRawPassthroughSurface, cliSupportsCompactAction } from '../../core/passthrough-commands.js';
@@ -140,6 +145,7 @@ import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
 import { sessionReasoningControl, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
+import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
 import { getSessionWorkingDir, buildNewTopicCliInput, getAvailableBots, persistStreamCardState, resumeSession, rememberLastCliInput, ensureSessionWhiteboard } from '../../core/session-manager.js';
 import { claimInitialUserTurn, markInitialUserTurnPending, releaseInitialUserTurn } from '../../core/initial-user-turn.js';
@@ -795,6 +801,16 @@ export async function commitRepoSelection(
 ): Promise<boolean> {
   const { ds, rootId, cardMessageId, larkAppId, operatorOpenId, activeSessions, sessionReply, prepareTurn } = ctx;
   const locTarget = localeForBot(ds.larkAppId);
+  // #4961: a mid-session repo/worktree switch closes the old session and posts
+  // its closed card (old workingDir + resume command) and close-failure errors
+  // into the same group/topic anchor. Apply the same audience gate; the
+  // ephemeral attempt stays raw (private to the operator), only the visible
+  // reply fallback is scrubbed at its call site.
+  const repoRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, operatorOpenId);
+  const scrubRepoText = (s: string, ...literalPaths: Array<string | undefined>): string =>
+    repoRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, ds.session.workingDir, locTarget, literalPaths) : s;
+  const scrubRepoCard = (cardJson: string): string =>
+    scrubWorktreeCardForAudience(ds.larkAppId, ds.chatType, operatorOpenId, cardJson, ds.session.workingDir, locTarget);
   // `/close` deletes the active-map entry without touching sessionId or
   // pendingRepo — identity against the map is the only tell that the session
   // this flow captured is gone. Checked alongside the generation snapshots.
@@ -857,11 +873,11 @@ export async function commitRepoSelection(
     }
     const moved = await moveSessionForRecovery(ctx, dirPath, opts?.riffRepoDirs);
     if (moved) {
-      await sessionReply(rootId, t(
+      await sessionReply(rootId, scrubRepoText(t(
         opts?.suppressConfirmReply ? 'card.repo.recovery_resend_hint' : 'card.repo.recovery_switched',
         { path: dirPath },
         locTarget,
-      ));
+      ), dirPath));
       logger.info(`[${tag(ds)}] Working directory recovered: session moved to ${dirPath}`);
     }
     return moved;
@@ -1068,14 +1084,14 @@ export async function commitRepoSelection(
         if (!opts?.suppressConfirmReply) {
           await sessionReply(
             rootId,
-            t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget),
+            scrubRepoText(t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget)),
             undefined,
             fallbackTurnId(ds, undefined),
           );
         } else if (opts.confirmReplyText) {
           await sessionReply(
             rootId,
-            opts.confirmReplyText,
+            scrubRepoText(opts.confirmReplyText),
             undefined,
             fallbackTurnId(ds, undefined),
           );
@@ -1107,7 +1123,7 @@ export async function commitRepoSelection(
       const reason = err instanceof Error ? err.message : String(err);
       logger.warn(`[${tag(ds)}] Repo switch refused because backing teardown was not proven: ${reason}`);
       try {
-        await sessionReply(rootId, t('cmd.repo.switch_close_failed', { error: reason }, locTarget));
+        await sessionReply(rootId, scrubRepoText(t('cmd.repo.switch_close_failed', { error: reason }, locTarget)));
       } catch (replyErr) {
         logger.warn(`[${tag(ds)}] Repo-switch teardown failure reply failed: ${replyErr instanceof Error ? replyErr.message : replyErr}`);
       }
@@ -1146,7 +1162,7 @@ export async function commitRepoSelection(
         if (hasProtectedSessionMutationOwnership(current)) {
           return { ok: false as const, error: 'dispatch_pending' as const };
         }
-        const closedCard = buildClosedSessionCard(current, locTarget);
+        const closedCard = await buildClosedSessionCardAsync(current, locTarget);
         // Preserve the old card in memory before durable close clears its old
         // frozen-card file; it is re-keyed under the replacement session below.
         parkStreamCard(current);
@@ -1256,7 +1272,9 @@ export async function commitRepoSelection(
       operatorOpenId,
       switched.closedCard,
       'interactive',
-      () => sessionReply(rootId, switched.closedCard, 'interactive'),
+      // The ephemeral attempt above is private to the operator; the visible
+      // fallback (topic groups / ephemeral unsupported) must be redacted.
+      () => sessionReply(rootId, scrubRepoCard(switched.closedCard), 'interactive'),
     );
     if (!opts?.suppressConfirmReply) {
       try {
@@ -1312,6 +1330,17 @@ export async function runAutoWorktreeCommit(deps: {
 }): Promise<void> {
   const { ds, anchor, larkAppId, baseDir, title, prompt, operatorOpenId, activeSessions, notify, prepareTurn, force, worktreePath, branch, reuseExisting, targetSubdir } = deps;
   ds.worktreeCreating = true;
+  // #4961: decide the audience privacy posture ONCE for this commit. Group/topic
+  // chats are public regardless of the operator; a private chat keeps raw
+  // diagnostics only for a strict allowlist admin. The switch off → false and
+  // every notice keeps its historical wording. The scrub wrapper is the final
+  // boundary for notices composed in this function (fail-closed / force
+  // failure); the service additionally picks path-free templates.
+  const redactPaths = worktreeNoticeRedacted(larkAppId, ds.chatType, operatorOpenId);
+  const scrubForAudience = (message: string, ...literalPaths: Array<string | undefined>): string =>
+    redactPaths ? scrubWorktreeNoticeText(larkAppId, message, baseDir, undefined, literalPaths) : message;
+  const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
+    notify(scrubForAudience(message, ...literalPaths));
   // Freeze the worker's sandbox decision on the session BEFORE the first
   // git/notice await: the fail-closed gate below and the later fork must consume
   // ONE snapshot. A dashboard `PUT /api/bot-sandbox` toggle landing during the
@@ -1352,7 +1381,8 @@ export async function runAutoWorktreeCommit(deps: {
       ));
     };
     const wt = await maybeCreateDefaultWorktree(larkAppId, baseDir, {
-      isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify, force, worktreePath, branch, reuseExisting,
+      isBotDefaultDir: true, title, prompt, locale: localeForBot(larkAppId), notify: notifyForAudience, force, worktreePath, branch, reuseExisting,
+      redactPaths,
       ...(reuseExisting && worktreePath ? { commitCreated } : {}),
       // The gate consumes the session's FROZEN decision (recorded above before
       // any await), never live bot config — see freezeSessionSandboxDecision.
@@ -1427,7 +1457,10 @@ export async function runAutoWorktreeCommit(deps: {
       }
       logger.warn(`[${tag(ds)}] auto-worktree fail-closed (oncall sandbox, session refused): ${e.reason}`);
       try {
-        await notify(t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)));
+        await notifyForAudience(redactPaths
+          ? t('worktree.auto_fail_closed_safe', { error: e.reason }, localeForBot(larkAppId))
+          : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, localeForBot(larkAppId)),
+          baseDir, ...attachedWorktreePaths(e));
       } catch { /* notices are best-effort — never mask the refusal */ }
       // Re-check AFTER the await: the pendingRepo guard above only proves we
       // owned the session when the notice STARTED. A notifier adoption (etc.)
@@ -1463,8 +1496,14 @@ export async function runAutoWorktreeCommit(deps: {
       // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
       // （不提示「重发 /tw」：thread 入口不识别生命周期别名，那样发会被当普通输入暂存。）
       try {
-        await notify(t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)));
-        await notify(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
+        // Same known-path list as the fail-closed branch: baseDir (which may
+        // contain spaces and appear verbatim in a raw git error) plus any paths
+        // structurally attached to the error.
+        await notifyForAudience(
+          t('cmd.repo.worktree_failed', { error }, localeForBot(larkAppId)),
+          baseDir, ...attachedWorktreePaths(e),
+        );
+        await notifyForAudience(t('daemon.choose_repo_no_card', undefined, localeForBot(larkAppId)));
       } catch { /* best-effort */ }
     }
   } finally {
@@ -1780,6 +1819,83 @@ export function clickedCardMoreActionsPinned(
   return ds.session.streamMoreActionsPinned === true;
 }
 
+/**
+ * Pre-admission cancellation for card stop actions (`stop_turn` and `term_action`
+ * `ctrlc`/`esc`). When a quota fallback chain switch already holds the bot-wide
+ * mutation gate (e.g. awaiting identity preparation), `withBotTurnAdmission`
+ * blocks inbound card callbacks until the switch finishes. Replicating the
+ * exact `canOperate` and target/staleness checks here lets an authorized, live
+ * stop button cancel the switch before its commit point without bypassing any
+ * permission or stale-card guard.
+ */
+export function noteCardStopBeforeAdmission(
+  input: unknown,
+  activeSessions: Map<string, DaemonSession>,
+  larkAppId?: string,
+): boolean {
+  const data = normalizeCardActionData(input);
+  const value = data?.action?.value;
+  if (!value) return false;
+  const actionType = value.action;
+  const isStopCard = actionType === 'stop_turn'
+    || (actionType === 'term_action' && (value.key === 'ctrlc' || value.key === 'esc'));
+  if (!isStopCard) return false;
+
+  const rootId = value?.root_id;
+  const ds = rootId
+    ? (larkAppId
+        ? getSessionByActionValue(activeSessions, rootId, larkAppId, value?.session_id, actionType)
+        : activeSessions.get(rootId))
+    : undefined;
+  const activeSwitch = ds?.quotaFallbackChainSwitch;
+  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+
+  const operatorOpenId = data?.operator?.open_id;
+  const effectiveAppId = larkAppId ?? ds.larkAppId;
+  if (!canOperate(effectiveAppId, ds.chatId, operatorOpenId)) return false;
+  if (!validateCardCliBinding(ds, value)) return false;
+  if (isSessionTransferring(ds)) return false;
+  if (!ds.worker || ds.worker.killed) return false;
+  const cliId = sessionCliId(ds);
+  if (ds.session.pendingForkSession && cliId === 'antigravity') return false;
+
+  if (actionType === 'stop_turn') {
+    if (cliId !== 'codex-app' && ds.initConfig?.codexRpcInput === true) return false;
+    const cardMessageId = data?.context?.open_message_id ?? data?.open_message_id;
+    const replyKey = typeof value.reply_card_turn_id === 'string'
+      ? replyCardKey(ds, value.reply_card_turn_id,
+          typeof value.reply_card_attempt === 'number' ? value.reply_card_attempt : undefined)
+      : undefined;
+    if (replyKey) {
+      const record = new TurnReplyCardStore(config.session.dataDir).read(replyKey);
+      if (!record || record.messageId !== cardMessageId || replyCardIsTerminal(record) || record.finalDelivered) {
+        return false;
+      }
+      if (cliId !== 'codex-app' && ds.replyCardRunningTurnId !== replyKey.turnId) return false;
+    }
+    if (cliId === 'codex-app') {
+      const target = ds.codexAppInterruptTarget;
+      const streamTarget = codexAppStopCardTarget(ds);
+      if (!target || (replyKey
+        ? target.replyTurnId !== replyKey.turnId || target.dispatchAttempt !== replyKey.dispatchAttempt
+        : !cardMessageId || cardMessageId !== ds.streamCardId || value.card_nonce !== ds.streamCardNonce
+          || !streamTarget || value.codex_app_stop_target !== streamTarget)) {
+        return false;
+      }
+      return cancelQuotaFallbackChainSwitch(ds, {
+        worker: ds.worker,
+        ...(target.replyTurnId ? { turnId: target.replyTurnId } : {}),
+      });
+    }
+    return cancelQuotaFallbackChainSwitch(ds, {
+      worker: ds.worker,
+      ...(replyKey ? { turnId: replyKey.turnId } : {}),
+    });
+  }
+
+  return cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker });
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -1986,6 +2102,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     st.restartedBrowsers = [...new Set([...(st.restartedBrowsers ?? []), bundleId])];
     logger.info(`[overload] browser ${label} restarted by owner ${operatorOpenId} (relaunched=${result.relaunched})`);
     return JSON.parse(buildOverloadAlertCard(st));
+  }
+  if (value?.action === CLI_RUNTIME_UPGRADE_ACTION && larkAppId) {
+    return handleCliRuntimeUpgradeClick({
+      larkAppId, operatorOpenId, messageId: cardMessageId, nonce: value.nonce,
+    }, localeForBot(larkAppId));
   }
   // ─── tmux 升级提醒卡（tmux_upgrade_*）────────────────────────────────────
   // 不绑 session。管理员闸门 + 卡片 nonce + 同时只跑一个任务都在 advisor 里；
@@ -2792,6 +2913,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!accepted) {
       return { toast: { type: 'error', content: t('card.quote.toast_busy', undefined, loc) } };
     }
+    // The picker can deliver search/page/select and confirm on ONE messageId.
+    // Preserve the exact confirmed interaction; all earlier captures stay
+    // unbound and cannot replace its grant. The later origin publication binds it.
+    rememberHostedTurnSource(ds, turnId, hostedIngressTurnSourceRef());
     // Turn bookkeeping — the same set retry_last_task arms. Without it this
     // injected turn is invisible to the card lifecycle: no fresh streaming card
     // (the first screen_update PATCHes the PREVIOUS turn's card), a stale
@@ -3535,7 +3660,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       {
         canOperate,
         getSession: sessionId => sessionStore.getSession(sessionId),
-        buildCard: (session, state) => buildClosedSessionCard(session, loc, state),
+        buildCard: (session, state) => state.phase === 'running'
+          // ACK the progress card immediately. A model-less TTADK resume command
+          // is hidden until the deferred build can prove its capability; never
+          // substitute the legacy -m fallback merely to meet the ACK window.
+          ? buildClosedSessionCard(session, loc, state, { suppressUnprobedTtadkResume: true })
+          : buildClosedSessionCardAsync(session, loc, state),
         cleanup: (sessionId, appId) => cleanupSessionWorktree(sessionId, appId),
         updateCard: (messageId, card) => updateMessage(larkAppId!, messageId, card),
         sendToOperator: (openId, card) => sendUserMessage(larkAppId!, openId, card, 'interactive'),
@@ -4398,7 +4528,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
               }),
               post: card => sessionReply(rootId, card, 'interactive'),
             }),
-          });
+          }, { preserveClaudeAdvisor: true });
           if (!restart || restart.startFailure || restart.joined) return 'claude_saved' as const;
           logger.info(`[${tag(ds)}] Claude session effort ${effort} saved; in-place reload requested`);
           return 'claude_restarting' as const;
@@ -4441,6 +4571,61 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return {
         toast: { type: 'success', content: t(`card.effort.${mutation.value}`, undefined, loc) },
         card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)) },
+      };
+    }
+
+    // Claude Code Advisor picker: saved on this session only (never the CLI's
+    // user-wide default), applied by an in-place reload now or at the next
+    // settled turn boundary (core/claude-advisor-apply.ts).
+    if (actionType === 'set_claude_advisor') {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      const freshCard = () => (ds && ds.streamCardId === cardMessageId && !isStreamingCardParkedOrPending(ds) ? {
+        card: { type: 'raw' as const, data: JSON.parse(buildStreamingCardJson(ds, ds.session.suspendedColdResume ? 'idle' : undefined)) },
+      } : {});
+      // A rejected pick must not keep displaying the unsaved value.
+      const warning = (key: string) => ({ toast: { type: 'warning', content: t(key, undefined, loc) }, ...freshCard() });
+      if (!ds || !operatorOpenId || !canOperate(ds.larkAppId, ds.chatId, operatorOpenId)) {
+        return warning('card.advisor.unavailable');
+      }
+      const mutation = await tryWithBotTurnMutation(ds.larkAppId, 1000, () => {
+        const current = getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType);
+        if (current !== ds || value.session_id !== ds.session.sessionId
+          || !cardMessageId || cardMessageId !== ds.streamCardId
+          || value.card_nonce !== ds.streamCardNonce
+          || isStreamingCardParkedOrPending(ds)) return 'stale' as const;
+        const control = claudeAdvisorControl(ds);
+        if (!control) return 'unsupported' as const;
+        if (!validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) return 'unavailable' as const;
+        if (value.expected_advisor !== control.selected) return 'stale' as const;
+        // Picking the pending choice again asks for a new reload; any other
+        // pick is saved first.
+        if (data.action?.option !== control.selected || !control.pending) {
+          let saved: ReturnType<typeof setSessionClaudeAdvisor>;
+          try {
+            saved = setSessionClaudeAdvisor(ds, data.action?.option, { setBy: operatorOpenId });
+          } catch (error) {
+            logger.warn(`[${tag(ds)}] Advisor choice save failed: ${String(error)}`);
+            return 'save_failed' as const;
+          }
+          if (saved !== 'saved') return saved;
+        }
+        forgetClaudeAdvisorApplyAttempt(ds);
+        // Back to what the process runs. A reload already on its way may still
+        // carry the earlier pick; the turn boundary after it brings it back.
+        if (!claudeAdvisorControl(ds)?.pending) return isSessionRestartInFlight(ds) ? 'saved_waiting' as const : 'unchanged' as const;
+        const applied = applyPendingClaudeAdvisor(ds, {
+          postCard: (_ds, root, card) => sessionReply(root, card, 'interactive'),
+          log: (_ds, line) => logger.info(`[${tag(ds)}] ${line}`),
+        }, rootId);
+        return applied === 'restarting' ? 'restarting' as const
+          : applied === 'waiting' ? 'saved_waiting' as const : 'saved_next_start' as const;
+      });
+      if (!mutation.acquired) return warning('card.advisor.busy');
+      if (mutation.value !== 'restarting' && mutation.value !== 'saved_waiting'
+        && mutation.value !== 'saved_next_start' && mutation.value !== 'unchanged') return warning(`card.advisor.${mutation.value}`);
+      return {
+        toast: { type: 'success', content: t(`card.advisor.${mutation.value}`, undefined, loc) },
+        ...freshCard(),
       };
     }
 
@@ -4585,7 +4770,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const botCfg = getBot(current.larkAppId).config;
         // Build the closed card BEFORE closeWorkerPoolSession — it reads the
         // live session's identity off `current`.
-        const card = buildClosedSessionCard(current, localeForBot(current.larkAppId));
+        const card = await buildClosedSessionCardAsync(current, localeForBot(current.larkAppId));
         // The clicked card IS the live streaming card in the common in-thread
         // (non-private) case. When so, patch it in place via the callback return
         // below instead of sending a separate closed card — a stray extra card
@@ -6611,6 +6796,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // there. Git can take many seconds, so ack with a toast and finish async.
     if (actionType === 'repo_rebuild_worktree' && ds) {
       const locDs = localeForBot(ds.larkAppId);
+      // #4961: rebuild receipts echo the restored worktree absolute path;
+      // apply the same audience gate as the rest of the recovery flow.
+      const rebuildRedact = worktreeNoticeRedacted(ds.larkAppId, ds.chatType, operatorOpenId);
+      const scrubRebuildText = (s: string, ...literalPaths: Array<string | undefined>): string =>
+        rebuildRedact ? scrubWorktreeNoticeText(ds.larkAppId, s, getSessionWorkingDir(ds), locDs, literalPaths) : s;
       const recovery = ds.workingDirRecovery;
       if (!cardMessageId || !isActiveRepoCard(ds, cardMessageId) || recovery?.cardMessageId !== cardMessageId) {
         return { toast: { type: 'info', content: t('cmd.repo.card_already_consumed', undefined, locDs) } };
@@ -6645,7 +6835,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           } catch (e) {
             const errMsg = e instanceof Error ? e.message : String(e);
             logger.warn(`[${tag(ds)}] Rebuilding deleted worktree ${recovery.path} failed: ${errMsg}`);
-            await sessionReply(rootId, t('card.repo.recovery_rebuild_failed', { error: errMsg }, locDs));
+            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuild_failed', { error: errMsg }, locDs), recovery.path));
             return;
           }
           // A `/cd` while git ran already moved the session; leave it there.
@@ -6657,7 +6847,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             });
             if (started) logger.info(`[${tag(ds)}] Rebuilt deleted worktree ${creation.path} on ${creation.branch}; first message starting there`);
           } else if (await moveSessionForRecovery(commitCtx, creation.path)) {
-            await sessionReply(rootId, t('card.repo.recovery_rebuilt', { path: creation.path, branch: creation.branch }, locDs));
+            await sessionReply(rootId, scrubRebuildText(t('card.repo.recovery_rebuilt', { path: creation.path, branch: creation.branch }, locDs), creation.path));
             logger.info(`[${tag(ds)}] Rebuilt deleted worktree ${creation.path} on ${creation.branch}`);
           }
         } catch (e) {
@@ -6725,7 +6915,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const oldCardMessageId = ds.repoCardMessageId;
       let newCardMessageId: string;
       try {
-        newCardMessageId = await sessionReply(rootId, newCard, 'interactive');
+        // #4961: the rebuilt picker re-embeds the current/missing host path;
+        // scrub its rendered prose for the audience before posting visibly.
+        const safeCard = scrubWorktreeCardForAudience(
+          ds.larkAppId, ds.chatType, operatorOpenId, newCard, getSessionWorkingDir(ds), locDs,
+        );
+        newCardMessageId = await sessionReply(rootId, safeCard, 'interactive');
       } catch (err) {
         logger.warn(
           `[${tag(ds)}] Failed to publish replacement repo picker; old card remains authoritative: `
@@ -7000,9 +7195,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       !sessionStillActive() ||
       targetDs.session.sessionId !== startSessionId ||
       !!targetDs.pendingRepo !== wasPending;
+    // #4961: the interactive repo-card worktree flow echoes host paths to the
+    // same group/topic anchor; apply the audience gate (group → redact even for
+    // an admin; private admin → raw; switch off → raw).
+    const wtRedact = worktreeNoticeRedacted(targetDs.larkAppId, targetDs.chatType, operatorOpenId);
+    const replyWt = (content: string, ...literalPaths: Array<string | undefined>) =>
+      sessionReply(rootId, wtRedact ? scrubWorktreeNoticeText(targetDs.larkAppId, content, undefined, locTarget, literalPaths) : content);
     const notSwitched = async (creation: { path: string; branch: string }, when: string) => {
       logger.info(`[${tag(targetDs)}] Worktree ${creation.path} created but session changed ${when} — not switching`);
-      await sessionReply(rootId, t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget));
+      await replyWt(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget), creation.path);
     };
     void (async () => {
       try {
@@ -7042,9 +7243,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             try { await removeRepoWorktree(c.repo, c.result.path); rolledBack++; }
             catch (re) { logger.warn(`[${tag(targetDs)}] rollback of ${c.result.path} failed: ${re instanceof Error ? re.message : re}`); }
           }
-          await sessionReply(rootId, rolledBack > 0
+          await replyWt(rolledBack > 0
             ? t('card.repo.worktree_rolled_back', { repo: pathBasename(failedRepo), error: errMsg, count: rolledBack }, locTarget)
-            : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget));
+            : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget), ...attachedWorktreePaths(e), failedRepo, ...created.map(c => c.result.path));
           return;
         }
         if (sessionChanged()) return notSwitched(creation, 'mid-flight');
@@ -7058,13 +7259,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
               logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${c.result.branch}): ${errMsg}`);
-              await sessionReply(rootId, t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget));
+              await replyWt(t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget), c.result.path);
             }
           }
         }
-        await sessionReply(rootId, t('cmd.repo.worktree_created', {
+        await replyWt(t('cmd.repo.worktree_created', {
           path: creation.path, branch: creation.branch, base: creation.baseRef,
-        }, locTarget));
+        }, locTarget), creation.path);
         // The reply above awaited a Lark round-trip — a plain switch (which is
         // NOT gated by worktreeCreating) can land in that window. Re-check
         // right before committing, or we'd kill the session it just spawned.
@@ -7083,7 +7284,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // Don't report it as a creation failure, or the user retries and
           // trips over "worktree target already exists".
           logger.warn(`[${tag(targetDs)}] Worktree ${creation.path} created but switching failed: ${e instanceof Error ? e.message : e}`);
-          await sessionReply(rootId, t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget));
+          await replyWt(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget), creation.path);
         }
       } finally {
         targetDs.worktreeCreating = false;

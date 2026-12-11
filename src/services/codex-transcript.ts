@@ -384,8 +384,24 @@ export interface CodexBridgeEvent {
    *     and holds it until its current work ends; the head keeps its place
    *     instead of expiring, but is NOT started (the running work is not it)
    *   - 'cli_settled' (Pi) says the CLI finished all queued work; a head
-   *     still held by it was not taken up and resumes its normal lease */
-  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question';
+   *     still held by it was not taken up and resumes its normal lease
+   *   - 'scheduled_task_created' binds a CLI-native recurring/scheduled daemon
+   *     task id to the creating turn's Lark topic anchor
+   *   - 'scheduled_turn_start' opens an autonomous turn triggered by a
+   *     CLI-native scheduled daemon wakeup (no explicit user input)
+   *   - 'scheduled_task_retired' removes a killed or terminally exited
+   *     scheduled task's topic anchor */
+  kind: 'user' | 'turn_started' | 'assistant_final' | 'turn_aborted' | 'turn_bind' | 'cot' | 'input_queued' | 'cli_settled' | 'async_question' | 'scheduled_task_created' | 'scheduled_turn_start' | 'scheduled_task_retired';
+  /** CLI-native scheduled task id for scheduled_task_created / scheduled_turn_start /
+   *  scheduled_task_retired events (e.g. Antigravity's `<cid>/task-N`). */
+  scheduledTaskId?: string;
+  /** Unique per-fire identifier for a scheduled_turn_start event so repeated
+   *  iterations mint distinct synthetic `scheduled-<fireId>` turn ids. */
+  scheduledFireId?: string;
+  /** Logical transcript step_index of the originating record, used to restore
+   *  correct event ownership when Antigravity writes records out of physical
+   *  order (e.g. a schedule planner lands before its USER_INPUT). */
+  logicalStep?: number;
   /** Concatenated text from the message's content blocks (input_text for
    *  user, output_text for assistant). Empty for 'cot' events. */
   text: string;
@@ -948,16 +964,34 @@ export interface CodexSpawnedSubagent {
   startedAtMs: number;
 }
 
-/** `event_msg/item_completed` → `SubAgentActivity` `started` carries the
- *  spawned collaboration sub-agent's own thread id. */
-function spawnedSubagentThreadId(obj: any): string | undefined {
+/** Native collaboration events correlate launches by tool call id and
+ *  terminal/resume activities by the spawned thread id. */
+export function parseCodexSubagentActivity(obj: any): {
+  kind: 'started' | 'completed' | 'interrupted' | 'interacted';
+  threadId: string;
+  itemId?: string;
+  agentPath?: string;
+} | undefined {
   if (obj?.type !== 'event_msg') return undefined;
   const p = obj.payload;
   if (p?.type !== 'item_completed') return undefined;
   const item = p.item;
-  if (item?.type !== 'SubAgentActivity' || item.kind !== 'started') return undefined;
-  const id = item.agent_thread_id;
-  return typeof id === 'string' && CODEX_THREAD_ID_RE.test(id) ? id : undefined;
+  if (item?.type !== 'SubAgentActivity'
+    || (item.kind !== 'started' && item.kind !== 'completed'
+      && item.kind !== 'interrupted' && item.kind !== 'interacted')) return undefined;
+  const threadId = item.agent_thread_id;
+  if (typeof threadId !== 'string' || !CODEX_THREAD_ID_RE.test(threadId)) return undefined;
+  return {
+    kind: item.kind,
+    threadId,
+    itemId: typeof item.id === 'string' ? item.id : undefined,
+    agentPath: typeof item.agent_path === 'string' ? item.agent_path : undefined,
+  };
+}
+
+function spawnedSubagentThreadId(obj: any): string | undefined {
+  const activity = parseCodexSubagentActivity(obj);
+  return activity?.kind === 'started' ? activity.threadId : undefined;
 }
 
 function localDateDir(sessionsRoot: string, ms: number): string {
