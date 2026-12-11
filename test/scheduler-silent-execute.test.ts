@@ -32,6 +32,7 @@ import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { setScheduleAuthorityStore } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
+import { removePromptContextDir } from '../src/services/prompt-context-store.js';
 import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
 import { turnDispatchedAt } from '../src/core/turn-outcome.js';
 
@@ -282,6 +283,15 @@ function forkedPayload(): any {
 }
 
 beforeEach(() => {
+  // Hook-mode opening/follow-up turns write a per-turn sidecar under
+  // prompt-ctx/<sessionId>. The mocked session store reuses `sess-1` across
+  // tests, so a sidecar written by an earlier test survives into the next one.
+  // writePromptContext({rejectDuplicate:true}) then reports 'duplicate' for the
+  // same visible PTY text, and the builder falls back to the inline
+  // `<user_message>` envelope — making a hook-mode opening look inline.
+  // Clear this file's disposable sidecars before every test so each opening is
+  // judged on its own write, exactly as a fresh session would.
+  removePromptContextDir('sess-1');
   BOT.config.topicUnavailablePolicy = 'legacy';
   store.clear();
   sessionSeq = 0;
