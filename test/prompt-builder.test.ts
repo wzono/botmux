@@ -1535,7 +1535,14 @@ describe('replyDelivery=transcript envelope', () => {
     expect(codexFollowTranscript).toContain('<user_message>\n继续\n</user_message>');
 
     const codexBareTranscript = buildFollowUpContent('继续', 'sid-m3', { ...base, cliId: 'codex', solo: true, selfMention, messageLocation: sameLoc });
-    expect(codexBareTranscript).toBe('继续');
+    // The operator response-style contract (#4850) is a Botmux-owned block
+    // appended after the bare user text, so visible content still opens with
+    // the user's words and carries no other envelope block.
+    expect(codexBareTranscript.startsWith('继续')).toBe(true);
+    expect(codexBareTranscript).not.toContain('<session_id>');
+    expect(codexBareTranscript).not.toContain('<botmux_formatting>');
+    expect(codexBareTranscript).not.toContain('<botmux_reminder>');
+    expect(codexBareTranscript).not.toContain('<message_location');
 
     // 3. 冷重拉（buildReforkCliInput）：非 injectsSessionContext CLI 补发一次 <botmux_formatting>（及 <session_id>），
     //    injectsSessionContext CLI（claude-code）已走系统提示，不再塞进续轮正文。
