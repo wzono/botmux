@@ -1,3 +1,4 @@
+import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
@@ -10,6 +11,7 @@ import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
 import { normalizeCodexProfile, assertCodexProfileConfig } from './services/codex-profiles.js';
 import { normalizeMessageListenerReplyMode } from './services/message-listener-reply-policy.js';
+import { normalizeMessageListenerCreator, normalizeMessageListenerGroupRevisions } from './services/message-listener-identity.js';
 import {
   normalizeMessageListenerPrecheck,
   type MessageListenerPrecheckConfig,
@@ -69,6 +71,7 @@ import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeGroupIdleClose, type GroupIdleCloseSettings } from './core/group-idle-close.js';
 import { normalizeIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { normalizeGroupSerialInput } from './core/group-serial-input.js';
+import { normalizeSuperAgentConfig, type SuperAgentConfig } from './core/superagent/model.js';
 import { normalizeGroupDefaultModels, type GroupDefaultModels } from './core/group-default-models.js';
 import type { GroupJoinAnchorMode } from './core/auto-start.js';
 import type { PricingOverrides } from './services/model-pricing.js';
@@ -319,6 +322,10 @@ export type { MessageListenerPrecheckConfig };
 
 export interface MessageListenerConfig {
   enabled: boolean;
+  /** Host-certified creator; client updates cannot assign or replace it. */
+  creator?: import('./services/message-listener-identity.js').MessageListenerCreator;
+  /** New save generation prevents deleted/recreated rules from reviving old runs. */
+  executionRevision?: string;
   /** Opt in to closing listener-created sessions after successful completion. */
   autoCloseAfterCompletion?: boolean;
   name?: string;
@@ -1301,6 +1308,9 @@ function normalizeMessageListenerConfig(raw: unknown, botIndex: number, chatId: 
 
   return {
     enabled,
+    ...(normalizeMessageListenerCreator(entry.creator) ? { creator: normalizeMessageListenerCreator(entry.creator) } : {}),
+    ...(typeof entry.executionRevision === 'string' && entry.executionRevision.length > 0 && entry.executionRevision.length <= 200
+      ? { executionRevision: entry.executionRevision } : {}),
     ...(normalizeNonEmptyString(entry.name) ? { name: normalizeNonEmptyString(entry.name) } : {}),
     ...(entry.autoCloseAfterCompletion === true ? { autoCloseAfterCompletion: true } : {}),
     ...(normalizeNonEmptyString(entry.replyCardTitle) ? { replyCardTitle: normalizeNonEmptyString(entry.replyCardTitle) } : {}),
@@ -1379,6 +1389,7 @@ export interface BotDefaultOncall {
   workingDir: string;
   since: number;
   traceDir?: string;
+  traceBytedcli?: true;
 }
 
 export interface SubstituteTarget {
@@ -1568,6 +1579,8 @@ export interface SessionGroupConfig {
 export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
   internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
+  /** Independent internal execution pool; never inferred from legacy taskRouting. */
+  internalTaskExecution?: import('./services/internal-agent-registry.js').InternalTaskHostConfig;
   larkAppId: string;
   larkAppSecret: string;
   /** Additive transport selection. Absent and explicit direct are identical. */
@@ -2869,10 +2882,17 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 校验与稀疏存储见 core/task-routing/model.ts 的 normalizeBotTaskRoutingConfig。
    */
   taskRouting?: BotTaskRoutingConfig;
+  /**
+   * Super-Agent（全局单入口路由 + 订阅直通 + Handback）配置。默认关闭（未配置或不设 `enabled: true`
+   * 时零行为变化）。校验与归一化见 core/superagent/model.ts 的 normalizeSuperAgentConfig。
+   */
+  superAgent?: SuperAgentConfig;
   /** Chat IDs excluded from group-join and new-topic auto-start (explicit requests still work). */
   autoStartExcludedChats?: string[];
   /** Bot-wide default listener. It applies to every joined group without an override. */
   globalMessageListener?: MessageListenerConfig;
+  /** Group mode changes revoke earlier inherited executions even after re-enabling. */
+  messageListenerGroupRevisions?: Record<string, string>;
   /** Per-chat exceptions to {@link globalMessageListener}; an absent entry inherits. */
   groupMessageListenerOverrides?: Record<string, GroupMessageListenerOverride>;
   /** @deprecated Read-only compatibility shape; normalized as custom overrides. */
@@ -4912,7 +4932,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? rawDefault.since
         : 0;
       const traceDir = typeof rawDefault.traceDir === 'string' ? rawDefault.traceDir.trim() : '';
-      defaultOncall = { enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}) };
+      defaultOncall = {
+        enabled: enabled && !!workingDir, workingDir, since, ...(traceDir ? { traceDir } : {}),
+        ...(rawDefault.traceBytedcli === true ? { traceBytedcli: true } : {}),
+      };
     }
 
     let defaultOncallAutoboundChats: string[] | undefined;
@@ -5765,9 +5788,16 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           : raw);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
+      // Explicit hydration: unknown keys are otherwise dropped by this loader.
+      internalTaskExecution: validInternalTaskHostConfig(entry.internalTaskExecution) ? entry.internalTaskExecution : undefined,
       // 非法的 taskRouting 配置按关处理（不阻断 bot 启动）；写入路径已校验。
       taskRouting: (() => {
         const parsed = normalizeBotTaskRoutingConfig(entry.taskRouting);
+        return parsed.ok ? parsed.value ?? undefined : undefined;
+      })(),
+      // 非法的 superAgent 配置按关处理（不阻断 bot 启动）；写入路径已校验。
+      superAgent: (() => {
+        const parsed = normalizeSuperAgentConfig(entry.superAgent);
         return parsed.ok ? parsed.value ?? undefined : undefined;
       })(),
       autoStartExcludedChats: Array.isArray(entry.autoStartExcludedChats) ? entry.autoStartExcludedChats.filter((id: unknown): id is string => typeof id === 'string') : undefined,
@@ -5779,6 +5809,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 才能用完整邮箱/手机号等标识 @ 群内任意成员（见 BotConfig 上的说明）。
       allowArbitraryMention: entry.allowArbitraryMention === true || undefined,
       globalMessageListener,
+      messageListenerGroupRevisions: normalizeMessageListenerGroupRevisions(entry.messageListenerGroupRevisions),
       groupMessageListenerOverrides: Object.keys(mergedGroupMessageListenerOverrides).length > 0
         ? mergedGroupMessageListenerOverrides
         : undefined,

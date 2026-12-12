@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { recordScheduledSessionRun } from './scheduled-send.js';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
@@ -1151,15 +1151,55 @@ export function renderStewardContextBlock(larkAppId: string | undefined, chatId:
   }
 }
 
+export type SuperAgentContextBlockProvider = (input: {
+  larkAppId: string;
+  chatId: string;
+  chatType?: 'group' | 'p2p';
+  scope?: 'thread' | 'chat';
+  rootMessageId?: string;
+  senderOpenId?: string;
+}) => string;
+
+let superAgentContextBlockProvider: SuperAgentContextBlockProvider | null = null;
+
+/** daemon 启动时注入 Super-Agent 上下文渲染器；未注入或未开启时返回空串。 */
+export function setSuperAgentContextBlockProvider(provider: SuperAgentContextBlockProvider | null): void {
+  superAgentContextBlockProvider = provider;
+}
+
+export function renderSuperAgentContextBlock(
+  larkAppId: string | undefined,
+  chatId: string | undefined,
+  sessionId?: string,
+  senderOpenId?: string,
+): string {
+  if (!larkAppId || !chatId || !superAgentContextBlockProvider) return '';
+  try {
+    const persisted = sessionId ? sessionStore.getSession(sessionId) : undefined;
+    const effectiveSender = senderOpenId ?? persisted?.lastCallerOpenId ?? persisted?.ownerOpenId;
+    return superAgentContextBlockProvider({
+      larkAppId,
+      chatId,
+      ...(persisted?.chatType ? { chatType: persisted.chatType } : {}),
+      ...(persisted?.scope ? { scope: persisted.scope } : {}),
+      ...(persisted?.rootMessageId ? { rootMessageId: persisted.rootMessageId } : {}),
+      ...(effectiveSender ? { senderOpenId: effectiveSender } : {}),
+    });
+  } catch {
+    return '';
+  }
+}
+
 function renderApplicationRoleBlock(
   larkAppId: string | undefined,
   chatId: string | undefined,
-  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean },
+  opts?: { followUp?: boolean; escapeTagLikeContent?: boolean; sessionId?: string; senderOpenId?: string },
 ): string {
   return [
     renderRoleContextBlock(larkAppId, chatId, opts),
     renderProjectGroupModeBlock(larkAppId, chatId),
     renderStewardContextBlock(larkAppId, chatId),
+    renderSuperAgentContextBlock(larkAppId, chatId, opts?.sessionId, opts?.senderOpenId),
   ].filter(Boolean).join('\n\n');
 }
 
@@ -1866,6 +1906,8 @@ function buildNewTopicBlocks(
 
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
     escapeTagLikeContent: compactTraexRpcContext,
+    sessionId,
+    senderOpenId: sender?.openId,
   });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
@@ -2152,7 +2194,10 @@ export function buildNewTopicCliInput(
       { ...opts, attachments, cliId },
     );
   }
-  const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId);
+  const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
+    sessionId,
+    senderOpenId: sender?.openId,
+  });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
@@ -2351,6 +2396,8 @@ function buildFollowUpBlocks(
   const roleBlock = renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
     followUp: !opts?.traexRpcContext,
     escapeTagLikeContent: !!opts?.traexRpcContext,
+    sessionId,
+    senderOpenId: opts?.sender?.openId,
   });
   const whiteboardBlock = renderWhiteboardBlock({
     whiteboardId: opts?.whiteboardId,
@@ -3058,7 +3105,11 @@ function buildFollowUpCliInputUnmarked(
       opts,
     );
   }
-  const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, { followUp: true });
+  const roleBlock = renderApplicationRoleBlock(opts.larkAppId, opts.chatId, {
+    followUp: true,
+    sessionId,
+    senderOpenId: opts.sender?.openId,
+  });
   const formattingBlock = followUpFormattingBlock(opts, {
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
     injectsSessionContext: true,
@@ -3630,6 +3681,10 @@ async function restoreActiveSessionsBeforeCapacityReady(
   let active = sessions
     .filter(s => {
       if (s.status !== 'active') return false;
+      // Internal executions have an explicit, one-shot host dispatch ledger.
+      // The generic cold-resume path may replay lastCliInput; it must not infer
+      // restart authority for a delegated task with an uncertain launch receipt.
+      if (sessionStore.hasInternalTaskSessionBinding(s)) return false;
       if (s.workspaceRetirement) {
         logger.info(`Skipping workspace-retired session ${s.sessionId} during restore (operationId=${s.workspaceRetirement.operationId})`);
         return false;
@@ -6763,6 +6818,27 @@ export interface OwnerBatchTurnInput {
   queueAfterActiveTurn?: true;
   /** 受管自续跑只允许进入这个已认证会话；缺失或其他 sessionId 必须 fail closed。 */
   expectedSessionId?: string;
+  /** Super-Agent adopt：缺活跃实例时先用 resumeSession 恢复这个精确会话，再按 expectedSessionId 复核。 */
+  resumeClosedSessionId?: string;
+  /** 新会话的显式工作目录（Super-Agent route --repo / adopt 继承值）。 */
+  workingDir?: string;
+}
+
+const SUPERAGENT_ACCEPTED_TURN_MEMORY = 256;
+
+/** sa-* 是崩溃恢复会复用的稳定回合 ID；历史 Worker commit 或本进程交接记录都可证明幂等。 */
+function superAgentTurnAlreadyAccepted(ds: DaemonSession, turnId: string): boolean {
+  return turnId.startsWith('sa-')
+    && (ds.superAgentAcceptedTurnIds?.has(turnId) === true
+      || ds.session.superAgentInputReceipts?.[turnId] !== undefined
+      || ds.session.dispatchInputReceipts?.[turnId] !== undefined);
+}
+
+function noteSuperAgentTurnAccepted(ds: DaemonSession, turnId: string): void {
+  if (!turnId.startsWith('sa-') || ds.superAgentAcceptedTurnIds?.has(turnId)) return;
+  const ids = (ds.superAgentAcceptedTurnIds ??= new Set<string>());
+  ids.add(turnId);
+  if (ids.size > SUPERAGENT_ACCEPTED_TURN_MEMORY) ids.delete(ids.values().next().value!);
 }
 
 /**
@@ -6875,10 +6951,23 @@ export async function deliverOwnerBatchTurn(
 
   refreshCliVersion(bot.config);
   const key = sessionKey(anchor, larkAppId);
+  if (input.resumeClosedSessionId
+    && ![...activeSessions.values()].some(ds => ds.session.sessionId === input.resumeClosedSessionId)) {
+    const resumed = await resumeSession(input.resumeClosedSessionId, activeSessions);
+    if (!resumed.ok) {
+      throw new Error(`superagent adopt resume failed (${resumed.error})${resumed.activeSessionId ? `: occupied by ${resumed.activeSessionId}` : ''}`);
+    }
+  }
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
-    if (input.expectedSessionId && existing?.session.sessionId !== input.expectedSessionId) {
+    const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
+    if (requiredSessionId && existing?.session.sessionId !== requiredSessionId) {
       throw new Error('self_continue_session_changed');
+    }
+    if (existing && superAgentTurnAlreadyAccepted(existing, turnId)) {
+      // 历史 Worker 收据补记到本 daemon 的有界交接表；重投只回相同 session，不再注入。
+      noteSuperAgentTurnAccepted(existing, turnId);
+      return { sessionId: existing.session.sessionId, created: false };
     }
     if (existing) {
       runtime?.assertTurnAdmission?.(existing);
@@ -6950,6 +7039,7 @@ export async function deliverOwnerBatchTurn(
               ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
             })) {
               noteAcceptedSelfContinue();
+              noteSuperAgentTurnAccepted(existing, turnId);
               logger.info(`[decision-board] Batch turn ${turnId} injected into steward session ${existing.session.sessionId}`);
               return { sessionId: existing.session.sessionId, created: false };
             }
@@ -6977,6 +7067,7 @@ export async function deliverOwnerBatchTurn(
           throw err;
         }
         noteAcceptedSelfContinue();
+        noteSuperAgentTurnAccepted(existing, turnId);
         logger.info(`[decision-board] Batch turn ${turnId} cold-resumed steward session ${existing.session.sessionId}`);
         return { sessionId: existing.session.sessionId, created: false };
       }
@@ -7003,6 +7094,7 @@ export async function deliverOwnerBatchTurn(
       if (!input.silent && sender?.type === 'user') stampHumanActivity(session, now);
     }
     session.lastMessageAt = new Date(now).toISOString();
+    if (input.workingDir !== undefined) session.workingDir = input.workingDir;
     sessionStore.updateSession(session);
     messageQueue.ensureQueue(anchor);
     const ds: DaemonSession = {
@@ -7018,7 +7110,7 @@ export async function deliverOwnerBatchTurn(
       cliVersion: getCurrentCliVersion(),
       lastMessageAt: now,
       hasHistory: false,
-      workingDir: effectiveDefaultWorkingDir(bot.config),
+      workingDir: input.workingDir ?? effectiveDefaultWorkingDir(bot.config),
       initialStartPending: true,
       pendingPrompt: input.prompt,
     };
@@ -7066,6 +7158,7 @@ export async function deliverOwnerBatchTurn(
     }
     ds.initialStartPending = false;
     ds.pendingPrompt = undefined;
+    noteSuperAgentTurnAccepted(ds, turnId);
     logger.info(`[decision-board] Batch turn ${turnId} spawned steward session ${session.sessionId} (anchor ${anchor})`);
     return { sessionId: session.sessionId, created: true };
   });
@@ -7227,6 +7320,68 @@ export async function deliverWorkflowNodeTurn(
     ds.pendingPrompt = undefined;
     logger.info(`[workflow] node turn ${turnId} spawned session ${session.sessionId} (topic ${anchor})`);
     return { sessionId: session.sessionId };
+  });
+}
+
+export interface InternalTaskSessionLaunchInput {
+  larkAppId: string; chatId: string; rootMessageId: string; sessionId: string;
+  binding: sessionStore.InternalTaskSessionBinding;
+  prompt: string; workingDir: string; title?: string; attachments?: LarkAttachment[];
+  deployment: 'local' | 'remote'; requiresOriginalUser: boolean;
+  /** Trusted host callback validates and publishes the original identity before launch. */
+  prepareAuthority?: (session: DaemonSession, turnId: string) => Promise<{ mode: 'independent' | 'original-user'; bindingId?: string }>;
+  /** Durable worker control CAS: verify current claim and cancellation, then bind session. */
+  commitStart: (session: DaemonSession) => boolean;
+}
+export type InternalTaskSessionLaunchResult = { sessionId: string; state: 'starting' | 'already-started' | 'uncertain' | 'blocked'; reason?: string };
+/** Dedicated execution entry: no ordinary chat folding, banner, ownerbatch,
+ * whiteboard creation or title model. The regular fork freezes the real CLI
+ * launch snapshot. A persisted dispatching/submitted birth is never replayed. */
+export async function launchInternalTaskSession(input: InternalTaskSessionLaunchInput,
+  activeSessions: Map<string, DaemonSession>, refreshCliVersion: RefreshCliVersion): Promise<InternalTaskSessionLaunchResult> {
+  const bot = getAllBots().find(item => item.config.larkAppId === input.larkAppId);
+  if (!bot) throw new Error('internal_worker_bot_not_loaded');
+  const blocked = (reason: string): InternalTaskSessionLaunchResult => ({ sessionId: input.sessionId, state: 'blocked', reason });
+  if ((input.requiresOriginalUser && input.deployment !== 'local') || (input.deployment === 'local' && !input.prepareAuthority)) return blocked('original_user_authority_unavailable');
+  if (!input.workingDir || !isAbsolute(input.workingDir) || !existsSync(input.workingDir) || !statSync(input.workingDir).isDirectory()) return blocked('internal_working_directory_unavailable');
+  const key = sessionKey(input.rootMessageId, input.larkAppId), turnId = input.binding.eventId;
+  return withActiveSessionKeyLock(activeSessions, key, async () => {
+    const existing = activeSessions.get(key);
+    if (existing && existing.session.sessionId !== input.sessionId) return blocked('internal_topic_already_owned');
+    const session = sessionStore.createInternalTaskSession({ sessionId: input.sessionId, larkAppId: input.larkAppId,
+      chatId: input.chatId, rootMessageId: input.rootMessageId, title: input.title ?? `Internal task ${input.binding.taskId}`,
+      workingDir: input.workingDir, binding: input.binding });
+    if (session.status !== 'active') return blocked('internal_session_closed');
+    if (session.internalTask.phase !== 'reserved') return { sessionId: session.sessionId,
+      state: existing?.worker && !existing.worker.killed ? 'already-started' : 'uncertain', reason: 'native_receipt_reconciliation_required' };
+    refreshCliVersion(bot.config);
+    const now = Date.now();
+    const ds: DaemonSession = existing ?? { session, worker: null, workerPort: null, workerToken: null,
+      larkAppId: input.larkAppId, chatId: input.chatId, chatType: 'group', scope: 'thread',
+      spawnedAt: sessionCreatedAtMs(session), cliVersion: getCurrentCliVersion(), lastMessageAt: now,
+      hasHistory: false, workingDir: input.workingDir, initialStartPending: true, suppressRecoveryCard: true };
+    ds.session = session;
+    const authority = input.prepareAuthority ? await input.prepareAuthority(ds, turnId) : { mode: 'independent' as const };
+    if ((input.requiresOriginalUser || input.deployment === 'local') && (authority.mode !== 'original-user' || !authority.bindingId)) return blocked('original_user_authority_unverified');
+    if (input.deployment === 'remote' && authority.mode !== 'independent') return blocked('remote_user_authority_forbidden');
+    if (!input.commitStart(ds)) return blocked('internal_start_cancelled_or_claim_lost');
+    const dispatchToken = randomUUID();
+    if (!sessionStore.claimInternalTaskSessionStart(session.sessionId, dispatchToken, authority)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_dispatch_already_claimed' };
+    if (!setActiveSessionIfActive(activeSessions, key, ds)) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_active_registration_lost' };
+    const payload: CliTurnPayload = { content: buildZeroPromptInput(input.prompt, input.attachments), attachments: input.attachments,
+      trustedCaller: { requestLarkAppId: input.larkAppId, senderType: 'bot' } };
+    // Keep the real sender a bot even with same-host authority. The dedicated
+    // authority binding, not an invented human sender, is the credential source.
+    rememberLastCliInput(ds, input.prompt, payload, turnId);
+    ds.suppressRecoveryCard = true;
+    const accepted = forkWorker(ds, payload, turnId, {
+      onAdmission: state => { if (state === 'rejected') ds.initialStartPending = false; },
+      onDeferredLaunchFailed: () => { ds.initialStartPending = false; },
+    });
+    if (!accepted) return { sessionId: session.sessionId, state: 'uncertain', reason: 'internal_worker_admission_unconfirmed' };
+    sessionStore.markInternalTaskSessionSubmitted(session.sessionId, dispatchToken);
+    // Native receipt clears this flag; asynchronous admission is not execution.
+    return { sessionId: session.sessionId, state: 'starting' };
   });
 }
 

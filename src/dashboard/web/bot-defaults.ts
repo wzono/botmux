@@ -111,7 +111,10 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.workingDirField', 'botDefaults.oncallTraceDirField'],
+    fieldKeys: [
+      'botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify',
+      'botDefaults.workingDirField', 'botDefaults.oncallTraceDirField', 'botDefaults.oncallTraceBytedcli',
+    ],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -184,6 +187,26 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.taskRoutingCostTier',
       'botDefaults.taskRoutingStrengths',
       'botDefaults.taskRoutingLimitations',
+    ],
+  },
+  {
+    id: 'super-agent',
+    tab: 'sessions',
+    tile: 'session-mode',
+    titleKey: 'botDefaults.conversationArchTitle',
+    fieldKeys: [
+      'botDefaults.superAgentRouterSessionMode',
+      'botDefaults.superAgentRouterHomeChat',
+      'botDefaults.superAgentGlobalScope',
+      'botDefaults.superAgentIncludeDm',
+      'botDefaults.superAgentDefaultWorkerChat',
+      'botDefaults.superAgentDefaultWorkerApp',
+      'botDefaults.superAgentGlobalChats',
+      'botDefaults.superAgentExcludedChats',
+      'botDefaults.superAgentMaxInline',
+      'botDefaults.superAgentMaxHandbacks',
+      'botDefaults.superAgentStickyMs',
+      'botDefaults.superAgentRouterPrompt',
     ],
   },
   {
@@ -616,7 +639,7 @@ export type BotDefaultsRow = {
   agentSelectionKey?: string;
   /** CLI config profile dir (claude-code: CLAUDE_CONFIG_DIR); null/absent = CLI default. */
   cliConfigDir?: string | null;
-  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string };
+  defaultOncall?: { enabled?: boolean; workingDir?: string; since?: number; traceDir?: string; traceBytedcli?: boolean };
   defaultWorkingDir?: string | null;
   /** 「仓库选择卡片」形态的工作目录，与 defaultWorkingDir 互斥。 */
   workingDir?: string | null;
@@ -840,6 +863,8 @@ export type BotDefaultsRow = {
   steward?: import('../../core/decision-board/model.js').StewardConfig | null;
   /** Per-bot task-routing profile; null/absent = not participating. */
   taskRouting?: import('../../core/task-routing/model.js').BotTaskRoutingConfig | null;
+  /** Per-bot Super-Agent global router config; null/absent = disabled. */
+  superAgent?: import('../../core/superagent/model.js').SuperAgentConfig | null;
   /** Codex App 无进展提醒（#1162）。null = 默认（开启，90s）。 */
   noProgressNotify?: import('../../services/no-progress-notify-policy.js').NoProgressNotifyPolicy | null;
   /** Per-bot execution admission override; null/absent = inherit the global layer. */
@@ -984,6 +1009,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || (bot.regularGroupMentionMode != null && bot.regularGroupMentionMode !== 'always')],
     ['steward', fields(bot.steward)],
     ['task-routing', fields(bot.taskRouting)],
+    ['super-agent', fields(bot.superAgent)],
     ['substitute', fields(bot.substituteMode)],
     ['command-trigger', bot.commandTriggersConfigured !== false],
     ['cross-bot', bot.botToBotSameDir === false || bot.botToBotSerialInput != null],

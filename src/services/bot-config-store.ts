@@ -1,9 +1,11 @@
+import { isAbsolute, win32 } from 'node:path';
 import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from './owner-group-follow-policy.js';
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
 import { parseGroupCreationDefaults } from './group-creation-options.js';
 import { parseInviteConfig } from './invite-config.js';
 import { normalizeStewardConfig, type StewardConfig } from '../core/decision-board/model.js';
+import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeIdleSpinSuspendConfig } from '../core/idle-spin-config.js';
 import { formatZcodeModelChoice, resolveZcodeModelReference, zcodeAmbiguousModelIds } from './zcode-models.js';
@@ -113,10 +115,9 @@ import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.
  *   • immediate     — 运行时读取实时 `bot.config`，热更新后下一条消息/事件即生效。
  *   • next-session  — spawn CLI 时才读取，当前运行中的会话需 `/restart` 重启才换新值；
  *                     新会话直接用新值。
+ *   • daemon-restart — 仅 daemon 启动装配读取，必须重启 daemon；新会话不生效。
  *   • mixed         — 同一字段在不同 CLI/路径上时机不同（部分路径经配置推送实时生效，
  *                     其余沿用 spawn 时配置）；成功回执使用字段专属的混合提示文案。
- *   • daemon-restart — 仅在 daemon 启动装配期读取（事件路由/后台消费者等），
- *                     新会话或会话 `/restart` 都不会启用，必须重启 daemon。
  */
 export type ConfigEffect = 'immediate' | 'next-session' | 'mixed' | 'daemon-restart';
 
@@ -234,7 +235,9 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'ownerGroupFollow', configKey: 'ownerGroupFollow', kind: 'json', effect: 'immediate', clearable: true, hint: '主人进新群时自动邀请本机器人，默认关闭；JSON 支持 enabled、excludeChatIds、按群名或描述匹配的 includeRules / excludeRules、pollIntervalSeconds、默认 Oncall 启用时的人数上限 maxOncallChatMembers。仅使用主人本人的用户授权，首次扫描只建立基线；被移出后不再补拉；unset 关闭' },
   { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=Antigravity 重派同步与回合结束补漏，默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
+  { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；默认关闭，unset 关闭' },
   { key: 'internalTaskIngress', configKey: 'internalTaskIngress', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '实验性内部任务协议接收（仅落库与结果对账，不派单、不调模型），默认关闭；JSON：{"enabled":true,"fixedChatId":"oc_协作群","peers":[{"appId":"cli_对端应用","receiverOpenId":"ou_可选","unionId":"on_可选"}]}；身份只认飞书事件字段与本配置，正文自报身份无效；仅 daemon 启动时装配，改后需重启 daemon，非法块会告警并停用该路径；unset 关闭' },
+  { key: 'internalTaskExecution', configKey: 'internalTaskExecution', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '内部任务执行池，独立于 assign/taskRouting；默认关闭。配置 hostId、agents 能力与内部群 peers；需重启 daemon 生效。实验链路完整验收前不要启用业务写入；unset 关闭' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
   { key: 'chatManagerSharedTopic', configKey: 'chatManagerSharedTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '群负责人免 @ 接的顶层消息也开话题 on|off（默认 off）：仅在共享回复模式（/reply-mode shared）的普通群生效，回复挂到那条消息下面、和 @ 本 bot 一样，仍是群级同一个会话；需同时开 chatManagerEnabled' },
   { key: 'worktreeMultiPicker', configKey: 'worktreeMultiPicker', kind: 'boolean', effect: 'immediate', clearable: false, hint: 'repo 卡片 worktree 选择器默认多仓库模式 on|off（卡片「切换多仓库选择器」按钮同款）' },
@@ -378,8 +381,63 @@ export interface ConfigSnapshotRow {
   effect: ConfigEffect;
 }
 
+/**
+ * Host-path values in a snapshot row go through `showPath` when the audience
+ * must not see them. `scrubText` masks path substrings inside composite argv
+ * tokens (e.g. `HOME=/home/alice`, `--config=/srv/x`, a `sh -c` script) while
+ * keeping the surrounding assignment/flag structure; `showPath` still does a
+ * whole-value replacement for a token that is itself one path (spaces included).
+ */
+function snapshotFieldValue(
+  spec: ConfigFieldSpec,
+  cfg: BotConfig,
+  showPath?: (path: string) => string,
+  scrubText?: (text: string) => string,
+): unknown {
+  const value = cfg[spec.configKey];
+  if (!showPath) return value;
+  if (typeof value === 'string' && value && (spec.kind === 'dir'
+    || ((spec.configKey === 'summaryMemoryPath' || spec.configKey === 'assistantTemplateDir' || spec.configKey === 'launchShell')
+      && (isAbsolute(value) || win32.isAbsolute(value))))) return showPath(value);
+  const isRecord = (v: unknown): boolean => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (spec.configKey === 'externalActorAuthorization' && isRecord(cfg.externalActorAuthorization)) {
+    const auth = cfg.externalActorAuthorization!;
+    return typeof auth.command === 'string' && auth.command ? { ...auth, command: showPath(auth.command) } : auth;
+  }
+  if (spec.configKey === 'riff' && isRecord(cfg.riff)) {
+    const { jwtHome, jwtRefreshCmd } = cfg.riff!;
+    const isHostPath = (arg: unknown): arg is string =>
+      typeof arg === 'string' && (isAbsolute(arg) || win32.isAbsolute(arg));
+    // Hand-edited configs are not shape-checked here; leave a malformed value as is.
+    // Any argv entry can name a host file (a wrapper or interpreter runs a local script).
+    // A whole-path argv token is replaced verbatim (spaces safe); a composite token
+    // (env assignment, --flag=path, sh -c script) has its embedded paths scrubbed.
+    const scrubArg = (arg: unknown): unknown => {
+      if (typeof arg !== 'string') return arg;
+      if (isHostPath(arg)) return showPath(arg);
+      return scrubText ? scrubText(arg) : arg;
+    };
+    return {
+      ...cfg.riff!,
+      ...(typeof jwtHome === 'string' && jwtHome ? { jwtHome: showPath(jwtHome) } : {}),
+      ...(Array.isArray(jwtRefreshCmd)
+        ? { jwtRefreshCmd: jwtRefreshCmd.map(scrubArg) }
+        // Malformed hand-edited string shape is still rendered (never errors);
+        // scrub any embedded host paths rather than echoing them raw.
+        : typeof jwtRefreshCmd === 'string' && jwtRefreshCmd
+          ? { jwtRefreshCmd: scrubText ? scrubText(jwtRefreshCmd) : jwtRefreshCmd }
+          : {}),
+    };
+  }
+  return value;
+}
+
 /** 当前可编辑字段的快照（供 `/config get`）。不含 secret。 */
-export function getConfigSnapshot(larkAppId: string): {
+export function getConfigSnapshot(
+  larkAppId: string,
+  showPath?: (path: string) => string,
+  scrubText?: (text: string) => string,
+): {
   ok: true;
   rows: ConfigSnapshotRow[];
   info: { cliId: string; brand: string; resolvedAdmins: number; workingDirs: string[] };
@@ -391,7 +449,7 @@ export function getConfigSnapshot(larkAppId: string): {
     key: spec.key,
     value: spec.kind === 'cli'
       ? selectionKeyForBot(cfg.cliId, cfg.wrapperCli, cfg.cliLaunchMode)
-      : formatFieldValue(spec, (cfg as any)[spec.configKey], cfg),
+      : formatFieldValue(spec, snapshotFieldValue(spec, cfg, showPath, scrubText), cfg),
     effect: spec.effect,
   }));
   return {
@@ -1440,7 +1498,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1574,6 +1632,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
         if (spec.configKey === 'taskRouting') {
           const routing = normalizeBotTaskRoutingConfig(parsed);
           return routing.ok ? { ok: true, value: routing.value } : { ok: false, reason: `invalid_task_routing: ${routing.reason}` };
+        }
+        if (spec.configKey === 'superAgent') {
+          const sa = normalizeSuperAgentConfig(parsed);
+          return sa.ok ? { ok: true, value: sa.value } : { ok: false, reason: `invalid_super_agent: ${sa.reason}` };
         }
         if (spec.configKey === 'botActorOwnerBindings') {
           try {

@@ -6777,6 +6777,7 @@ describe('POST /api/sessions/:sessionId/durable-send', () => {
 
   it('fails closed when the durable handler is unavailable', async () => {
     const active = {
+      larkAppId: 'cli_test',
       session: { sessionId: 'session-durable-send', status: 'active' },
     } as any;
     const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(active);
@@ -9766,12 +9767,18 @@ describe('POST /api/schedules execution position', () => {
         body: JSON.stringify({ name: '带门禁巡检（已编辑）' }),
       });
       expect(ordinaryEditResponse.status).toBe(200);
-      expect((await ordinaryEditResponse.json()).task).toMatchObject({
+      const ordinaryEdited = (await ordinaryEditResponse.json()).task;
+      expect(ordinaryEdited).toMatchObject({
         name: '带门禁巡检（已编辑）',
         hasPrecondition: true,
         preconditionEnabled: true,
         preconditionSource: 'inline',
         preconditionScript: 'printf 1',
+      });
+      expect(preconditionEvents.filter(event => event.type === 'schedule.updated'
+        && Object.hasOwn(event.body.patch, 'personalRunAuthorizationTaskKey')).at(-1)?.body.patch).toEqual({
+        personalRunAuthorizationTaskKey: ordinaryEdited.personalRunAuthorizationTaskKey,
+        personalRunAuthorizationMode: null,
       });
       expect(resolveSchedulePrecondition(scheduleStore.getTask(created.id, appId)!, appId)).toMatchObject({
         kind: 'configured',

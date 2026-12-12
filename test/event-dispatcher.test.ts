@@ -158,6 +158,8 @@ vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => mockGetAllBots(),
   getBotOpenId: (...args: any[]) => mockGetBotOpenId(...(args as [string])),
   getOwnerOpenId: (...args: any[]) => mockGetOwnerOpenId(...args),
+  getDashboardAdminOpenIds: (larkAppId: string) =>
+    (mockGetBot(larkAppId)?.resolvedAllowedUsers ?? []).filter((id: string) => id.startsWith('ou_')),
   findOncallChat: (...args: any[]) => mockFindOncallChat(...(args as [string, string])),
   // PR 新增的 WS 域热切注册点：startLarkEventDispatcher 的 connect 会调用，
   // mock 返回注销函数（与真实 registerLarkDomainConnection 的清理语义一致）。
@@ -1145,6 +1147,7 @@ function setupBotState(opts?: {
 	  chatManagerEnabled?: boolean;
 	  chatManagerSharedTopic?: boolean;
 	  p2pMode?: 'thread' | 'chat' | 'group';
+  superAgent?: import('../src/core/superagent/model.js').SuperAgentConfig;
 	  summaryRange?: { limit?: number; sinceHours?: number };
 	  summaryMemory?: boolean;
 	  summaryMemoryPath?: string;
@@ -1197,6 +1200,7 @@ function setupBotState(opts?: {
 	      chatManagerSharedTopic: opts?.chatManagerSharedTopic,
 	      p2pMode: opts?.p2pMode,
         p2pOpen: opts?.p2pOpen,
+        superAgent: opts?.superAgent,
 	      summaryRange: opts?.summaryRange,
 	      summaryMemory: opts?.summaryMemory,
 	      summaryMemoryPath: opts?.summaryMemoryPath,
@@ -1903,6 +1907,28 @@ describe('strict private Oncall group intake', () => {
     await pendingUnrelated;
     expect(capture).toHaveBeenCalledExactlyOnceWith(unrelated);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('keeps a DM backfilled after a long disconnect out of capture once the in-flight receipt settles', async () => {
+    const receipt = Promise.withResolvers<ReturnType<typeof textReceipt>>();
+    mockPrivateForward.mockReturnValueOnce(receipt.promise);
+    const capture = vi.fn(() => true);
+    handlers.captureHumanInput = capture;
+    await deliver(groupAsk('om_funds_in_flight_backfilled', 'private question'));
+    const backfilled = {
+      ...dmReply('om_in_flight_backfilled_reply', 'om_preexisting_dm_root'),
+      __durableRecovery: { source: 'lark-history', ingressGap: true },
+    };
+    const pendingBackfilled = deliver(backfilled);
+    receipt.resolve(textReceipt('om_in_flight_backfilled_root', 'private question'));
+    await pendingBackfilled;
+    // 断线期间才建的捕获绑定不能拿旧话当回答：落到普通路由，按它自己的一轮处理。
+    expect(capture).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).toHaveBeenLastCalledWith(backfilled,
+      expect.objectContaining({ chatId: dmChatId, anchor: 'om_in_flight_backfilled_reply' }));
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
@@ -4408,6 +4434,29 @@ describe('decideRouting — p2p p2pMode (thread | chat)', () => {
       .toEqual({ scope: 'thread', anchor: 'root-dm' });
   });
 
+  it('Super-Agent DM 折叠只覆盖已认证 Router Owner；开放 DM 的非 Owner 保留 p2pMode=group/thread', async () => {
+    for (const p2pMode of ['group', 'thread'] as const) {
+      setupBotState({
+        p2pMode,
+        p2pOpen: true,
+        allowedUsers: ['ou_owner'],
+        superAgent: { enabled: true, includeDm: true },
+      });
+      expect(await decideRouting(MY_APP_ID, dm(), 'ou_owner')).toEqual({ scope: 'chat', anchor: 'oc_dm' });
+      expect(await decideRouting(MY_APP_ID, dm(), 'ou_stranger')).toEqual({ scope: 'thread', anchor: 'msg-dm' });
+    }
+  });
+
+  it('Super-Agent excluded DM 即使 Owner 也不覆盖既有 p2pMode', async () => {
+    setupBotState({
+      p2pMode: 'group',
+      p2pOpen: true,
+      allowedUsers: ['ou_owner'],
+      superAgent: { enabled: true, includeDm: true, excludedChatIds: ['oc_dm'] },
+    });
+    expect(await decideRouting(MY_APP_ID, dm(), 'ou_owner')).toEqual({ scope: 'thread', anchor: 'msg-dm' });
+  });
+
   it('p2pMode=chat does NOT leak into group routing (gate is p2p-only): group real-thread stays thread-scope', async () => {
     setupBotState({ p2pMode: 'chat' });
     expect(await decideRouting(MY_APP_ID, { message_id: 'msg-g', chat_id: 'oc_g', chat_type: 'group', root_id: 'root-g', thread_id: 'root-g' }))
@@ -6688,6 +6737,25 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('consumes only host-verified internal peer attachments in the fixed group', async () => {
+    const capture = vi.fn(() => true), consume = vi.fn(async () => ({ kind: 'consumed' as const }));
+    const peer = vi.fn((input: { sender: { appId?: string } }) => input.sender.appId === OTHER_BOT_APP_ID);
+    Object.assign(handlers, { internalTaskIngressChatId: 'chat-internal', handleInternalTaskMessage: consume,
+      isInternalTaskArtifactPeer: peer, captureHumanInput: capture });
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_known_image',
+      senderAppId: OTHER_BOT_APP_ID, messageType: 'image', content: JSON.stringify({ image_key: 'img_key' }) }));
+    expect(capture).not.toHaveBeenCalled(); expect(consume).not.toHaveBeenCalled();
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_unknown_file',
+      senderAppId: 'cli_unknown', messageType: 'file', content: JSON.stringify({ file_key: 'file_key' }) }));
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-external', messageId: 'om_external_image',
+      senderAppId: OTHER_BOT_APP_ID, messageType: 'image', content: JSON.stringify({ image_key: 'img_key' }) }));
+    await capturedHandlers['im.message.receive_v1'](makeBotMessageEvent({ chatId: 'chat-internal', messageId: 'om_human_file',
+      senderType: 'user', senderAppId: OTHER_BOT_APP_ID, messageType: 'file', content: JSON.stringify({ file_key: 'file_key' }) }));
+    expect(capture).toHaveBeenCalledTimes(3);
+    expect(peer).toHaveBeenCalledTimes(2);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
   it('quarantines a real unsupported protocol post without admitting it as text', async () => {

@@ -147,11 +147,24 @@ import {
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
 import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
+import { handleSchedulePersonalRunAuthorizationProxy } from './dashboard/schedule-personal-run-authorization-api.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
+import { handleSuperAgentApi } from './dashboard/superagent-api.js';
+import { SUPERAGENT_EXTERNAL_INBOUND_ROUTE } from './core/superagent/service.js';
+
+const superAgentMessagePreviewCache = new Map<string, string | null>();
+const SUPERAGENT_PREVIEW_CACHE_MAX = 500;
+function cacheSuperAgentMessagePreview(key: string, value: string | null): void {
+  if (superAgentMessagePreviewCache.size >= SUPERAGENT_PREVIEW_CACHE_MAX) {
+    const firstKey = superAgentMessagePreviewCache.keys().next().value;
+    if (firstKey !== undefined) superAgentMessagePreviewCache.delete(firstKey);
+  }
+  superAgentMessagePreviewCache.set(key, value);
+}
 import { oneShotTitleAllowed } from './services/session-group-title.js';
 import { handleAgentProfilesApi } from './dashboard/agent-profiles-api.js';
 import {
@@ -465,6 +478,7 @@ import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import { platformTunnelIdentityForPeer } from './platform/tunnel-peers.js';
 import { onPlatformClientDefaultsChange } from './platform/client-defaults.js';
 import { dashboardScheduleWriteHeaders } from './core/dashboard-schedule-creator.js';
+import { messageListenerWriteHeaders } from './services/message-listener-identity.js';
 import { handleWorkflowInitiatorApi, workflowInitiatorPreGateDenial } from './dashboard/workflow-initiator-api.js';
 import { handleWorkflowDraftsApi, handleWorkflowOrchestratorBotsApi, handleWorkflowProjectsApi, workflowOrchestratorBotOptions } from './dashboard/workflow-drafts-api.js';
 import { recentModelFailures } from './workflows/v3/draft-store.js';
@@ -7303,6 +7317,89 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    // ─── Super-Agent（全局单入口工单、订阅锚点与路由审计）───────────────────────
+    if (await handleSuperAgentApi(req, res, url, {
+      canManageHost: authed,
+      dataDir: config.session.dataDir,
+      readJsonBody,
+      bots: () => {
+        const online = new Map(registry.list().map(d => [d.larkAppId, d.botName] as const));
+        const configs = monitorBotConfigs();
+        const nameOf = dashboardBotNameLookup(configs);
+        return configs.map(cfg => ({
+          larkAppId: cfg.larkAppId,
+          botName: nameOf(cfg.larkAppId) || cfg.larkAppId,
+          online: online.has(cfg.larkAppId),
+          brand: cfg.brand ?? 'feishu',
+          superAgent: cfg.superAgent ?? null,
+        }));
+      },
+      resolveMessagePreview: async (appId, chatId, messageId) => {
+        const cacheKey = `${appId}:${messageId}`;
+        if (superAgentMessagePreviewCache.has(cacheKey)) {
+          return superAgentMessagePreviewCache.get(cacheKey) ?? undefined;
+        }
+        try {
+          const upstream = await proxyToDaemon(
+            appId,
+            `/api/groups/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+            { method: 'GET' },
+          );
+          if (!upstream.ok) {
+            if (upstream.status === 404 || upstream.status === 409) {
+              cacheSuperAgentMessagePreview(cacheKey, null);
+            }
+            return undefined;
+          }
+          const body = await upstream.json().catch(() => null) as {
+            ok?: boolean;
+            deleted?: boolean;
+            msgType?: string | null;
+            text?: string | null;
+          } | null;
+          if (!body?.ok) return undefined;
+          let preview: string;
+          if (body.deleted) {
+            preview = '（消息已撤回）';
+          } else if (typeof body.text === 'string' && body.text.trim()) {
+            const clean = body.text
+              .replace(/@_user_\d+\s*/g, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            preview = clean ? (clean.length > 120 ? `${clean.slice(0, 119)}…` : clean) : '[消息]';
+          } else {
+            const typeMap: Record<string, string> = {
+              image: '[图片消息]',
+              post: '[图文消息]',
+              file: '[文件消息]',
+              media: '[视频消息]',
+              audio: '[语音消息]',
+              interactive: '[卡片消息]',
+              sticker: '[表情消息]',
+              merge_forward: '[合并转发消息]',
+            };
+            preview = (body.msgType && typeMap[body.msgType]) || '[消息]';
+          }
+          cacheSuperAgentMessagePreview(cacheKey, preview);
+          return preview;
+        } catch {
+          return undefined;
+        }
+      },
+      forwardExternalInbound: async (appId, payload) => {
+        const upstream = await proxyToDaemon(appId, SUPERAGENT_EXTERNAL_INBOUND_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const body = await upstream.json().catch(() => ({ ok: false, error: `http_${upstream.status}` })) as Record<string, unknown>;
+        return { ok: upstream.ok && body.ok === true, status: upstream.status, body };
+      },
+    })) {
+      return;
+    }
+
     // ─── Agent 配置模板（agents.json）─────────────────────────────────────────
     // 不在 PUBLIC_READ_PATHS ⟹ 未认证已被 401；写操作在 handler 内另要 canManageHost。
     if (await handleAgentProfilesApi(req, res, url, {
@@ -8713,7 +8810,7 @@ const server = createServer(async (req, res) => {
       const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
       if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, '/api/global-message-listener', req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
+        ? { method: 'PUT', headers: messageListenerWriteHeaders(req, !!readPlatformBinding()), body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8726,7 +8823,7 @@ const server = createServer(async (req, res) => {
       const putBody = req.method === 'PUT' ? (Buffer.concat(chunks).toString('utf8') || '{}') : '';
       if (req.method === 'PUT' && rejectDashboardPrecheckWrite(putBody)) return;
       const upstream = await proxyToDaemon(larkAppId, `/api/group-message-listeners${chatId}`, req.method === 'PUT'
-        ? { method: 'PUT', headers: { 'content-type': 'application/json' }, body: putBody }
+        ? { method: 'PUT', headers: messageListenerWriteHeaders(req, !!readPlatformBinding()), body: putBody }
         : { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' }); res.end(await upstream.text()); return;
     }
@@ -8786,7 +8883,7 @@ const server = createServer(async (req, res) => {
         if (rejectDashboardPrecheckWrite(raw)) return;
         const upstream = await proxyToDaemon(larkAppId, `/api/message-listeners/${encodeURIComponent(chatId)}`, {
           method: 'PUT',
-          headers: { 'content-type': 'application/json' },
+          headers: messageListenerWriteHeaders(req, !!readPlatformBinding()),
           body: raw,
         });
         res.writeHead(upstream.status, { 'content-type': 'application/json' });
@@ -9468,6 +9565,7 @@ const server = createServer(async (req, res) => {
       getBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
     })) return;
     if (await handleTriggerUserAuthProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
+    if (await handleSchedulePersonalRunAuthorizationProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens, !!readPlatformBinding())) return;
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
     if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
 
