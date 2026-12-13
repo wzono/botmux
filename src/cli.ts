@@ -116,6 +116,7 @@ import {
   disableAutostart,
   autostartStatus,
   refreshAutostart,
+  readAutostartLaunchTargetEpoch,
   resolveLoginShellPath,
   autostartHookFileExists,
   clearWatchdogStopped,
@@ -3654,6 +3655,13 @@ function applyCompanionOptions(argv: string[]): void {
 let watchdogStart = false;
 
 async function cmdStart(): Promise<void> {
+  // Snapshot the macOS autostart launch-target epoch at the earliest possible
+  // point. The preflight below (deployment verification, dependency install,
+  // credential probes) can run for seconds/minutes; a newer process may advance
+  // the epoch in that window. The claim must predate that advancement, or the
+  // stale-epoch guard reads the already-new epoch and cannot tell this in-flight
+  // start apart from the newer writer (same-version/dev overlap regression).
+  const autostartClaimEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   // FIRST STATEMENT, before any await or dependency probe: those run as child
   // processes and would inherit the marker. See consumeAutostartUnitMarker.
   const bootHookStart = consumeAutostartUnitMarker();
@@ -3715,7 +3723,8 @@ async function cmdStart(): Promise<void> {
   // The boot hook marks itself so purely presentational waiting can be skipped
   // there (see startConfiguredFleet).
   await startConfiguredFleet(botsForCheck, { bootHookStart, watchdogStart, allowEmpty,
-    assertDeploymentCurrent: deploymentPermit?.assertCurrent });
+    assertDeploymentCurrent: deploymentPermit?.assertCurrent,
+    autostartClaimEpoch });
   // Explicit, non-blocking request to name the backend bugfix bot. Interactive
   // starts only: boot/watchdog starts have no reader for stdout.
   if (!bootHookStart && !watchdogStart && process.stdout.isTTY) {
@@ -3771,7 +3780,7 @@ async function preflightConfiguredBotCredentials() {
 
 async function startConfiguredFleet(
   botsForCheck: ReturnType<typeof loadBotsJson>,
-  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void } = {},
+  options: { bootHookStart?: boolean; watchdogStart?: boolean; allowEmpty?: boolean; assertDeploymentCurrent?: () => void; autostartClaimEpoch?: number } = {},
 ): Promise<void> {
   let skippedForIntentionalStop = false;
   let startedSupervisor = false;
@@ -3781,6 +3790,10 @@ async function startConfiguredFleet(
   // interactive shell or autostart unit without stalling concurrent lock waiters.
   const { resolveFleetLoginShellPath } = await import('./core/fleet-runtime.js');
   const startLoginShellPath = resolveFleetLoginShellPath();
+  // Use the epoch snapshotted at cmdStart entry (before preflight awaits).
+  // The fallback keeps direct callers correct if they did not snapshot early.
+  const startAutostartEpoch = options.autostartClaimEpoch
+    ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
 
   await withFileLock(PM2_FLEET_MUTATION_LOCK_TARGET, async () => {
     await withFileLock(BOTS_JSON_FILE, async () => {
@@ -3877,6 +3890,8 @@ async function startConfiguredFleet(
         pkgRoot: PKG_ROOT,
         configDir: CONFIG_DIR,
         logDir: LOG_DIR,
+        version: getVersion(),
+        claimEpoch: startAutostartEpoch,
         // The boot hook's PATH must reflect the user's LOGIN shell, not the
         // environment of whoever happens to run this command — a CLI session's
         // PATH is narrower than the user's shell and would strip tool dirs
@@ -4168,6 +4183,11 @@ async function cmdStop(): Promise<void> {
 }
 
 async function cmdRestart(): Promise<void> {
+  // Snapshot the autostart launch-target epoch BEFORE any await: deployment
+  // verification and the restart/health-gate below can outlast a newer
+  // upgrade+refresh. A late read would observe the advanced epoch and disable
+  // the stale-epoch guard for this in-flight same-version/dev restart.
+  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
   const allowEmpty = process.argv.includes('--allow-empty');
   applyCompanionOptions(process.argv.slice(3));
   const { refreshPersistedEnv, readFailureFallback } = prepareRestartDriverContext();
@@ -4318,6 +4338,8 @@ async function cmdRestart(): Promise<void> {
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
       logDir: LOG_DIR,
+      version: getVersion(),
+      claimEpoch: restartAutostartEpoch,
       // Same reason as the start path: the unit's PATH must come from the
       // user's login shell, not from this process's (possibly narrowed) PATH.
       // Probed above, outside this lock.
@@ -4378,8 +4400,10 @@ async function ensureBotDaemonStopped(
       if (r.ok) {
         return { ok: true, state: r.state, processName: r.name };
       }
-      // fleet_down maps to already-stopped for a single bot: if no supervisor is
-      // running, that bot isn't running either — the stop intent is satisfied.
+      // fleet_down maps to already-stopped for a single bot: no live supervisor
+      // owns the fleet, and stopBotViaSupervisor() already persisted durable
+      // stop-bot intent before returning fleet_down so any supervisor still in
+      // its pre-claim bootstrap window will honor it instead of spawning (#5004).
       if (r.reason === 'fleet_down') {
         return { ok: true, state: 'already-stopped', processName: r.name ?? appId };
       }
@@ -7699,7 +7723,7 @@ async function noteTurnFinalOutsideReplyCard(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -13616,11 +13640,16 @@ async function cmdSend(
   } | undefined;
   if (originSessionId) {
     const imOrigin = resolveVcMeetingImTurnOrigin(originSession, originTurnId);
+    // A host-accepted parent wake carries its own attempt. Preserve that
+    // attempt for the IM ledger, without claiming a meeting delivery receipt.
+    const internalWake = originTurnId?.startsWith('trg_runas_internal_') && originSession?.larkAppId
+      && !originSession.vcMeetingReceiver && new (await import('./core/internal-parent-wait.js')).InternalParentWaitStore(resolveDataDir())
+        .isAcceptedWake({ larkAppId: originSession.larkAppId, sessionId: originSessionId, turnId: originTurnId, dispatchAttempt: originDispatchAttempt });
     const managedOrigin: VcMeetingManagedSendOrigin = {
       receiverSessionId: originSessionId,
       receiverSession: !!originSession?.vcMeetingReceiver,
       turnId: originTurnId,
-      dispatchAttempt: originDispatchAttempt,
+      dispatchAttempt: internalWake ? undefined : originDispatchAttempt,
       currentImTurnOrigin: imOrigin,
     };
     const decision = evaluateVcMeetingManagedSend(resolveDataDir(), managedOrigin);
@@ -17400,11 +17429,15 @@ async function cmdSend(
       && !sendInto && !sendTopLevel && !overrideChatId
       ? resolveDispatchDispatcherAppId({ dataDir, dispatchRoot: dispatchTopicRoot, selfAppId: appId })
       : undefined;
+    const confirmedHumanOpenIds = new Set<string>();
+    if (replyTargetSenderOpenId && replyTargetSenderIsBot === false) {
+      confirmedHumanOpenIds.add(replyTargetSenderOpenId);
+    }
     // Explicit --mention targets whose bot-ness is not proven by the local
     // cross-ref or by confirmed-human reply evidence.
     const unprovenExplicit = [...explicitMentionOpenIds].filter(openId =>
       !knownBotOpenIds.has(openId)
-      && !(openId === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
+      && !confirmedHumanOpenIds.has(openId));
     // The live group bot-membership snapshot is fetched AT MOST once and only
     // when a decision or the coordinator mention filter actually needs it:
     //   1. an explicit --mention target lacks cross-ref/human-reply proof (the
@@ -17446,26 +17479,52 @@ async function cmdSend(
         // liveBotMembershipFailed / liveBotMembershipError are set in ensure.
       }
       if (dispatchDispatcherAppId || (coordinator && liveBotMembershipFailed)) {
-        // Live membership proves only that the target is SOME bot, never that it is
-        // NOT the dispatcher named by the signed binding. In a verified dispatch
-        // topic an unproven explicit target therefore fails before sending. The
-        // same rule protects coordinator topics when their live snapshot is absent.
-        const reason = liveBotMembershipFailed
-          ? ` 实时成员名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
-          : '';
-        console.error(
-          `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
-          + `（${unprovenExplicit.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
-          + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
-        );
-        process.exit(1);
+        // 仅对未被实时 Bot 名单认出的显式目标，通过群真人成员列表 (/members，不含 Bot)
+        // 做一次权威核验：确认为本群真人时，不可能是派单 Bot，放行正常 @ 真人；
+        // 仍未确认者（未进 cross-ref 的 Bot 或成员名单拉取失败）继续 fail closed。
+        const humanCandidates = unprovenExplicit.filter(openId => !bodyBotOpenIds.has(openId));
+        let humanLookupError: unknown;
+        if (humanCandidates.length > 0) {
+          try {
+            const { findCurrentChatUserMembers } = await import('./im/lark/client.js');
+            const humanMembers = await findCurrentChatUserMembers(appId, targetChatId, humanCandidates);
+            for (const openId of humanMembers) confirmedHumanOpenIds.add(openId);
+          } catch (error) {
+            humanLookupError = error;
+          }
+        }
+        const remainingUnproven = unprovenExplicit.filter(openId => !confirmedHumanOpenIds.has(openId));
+        if (remainingUnproven.length > 0) {
+          // Live membership proves only that the target is SOME bot, never that it is
+          // NOT the dispatcher named by the signed binding. In a verified dispatch
+          // topic an unproven explicit target therefore fails before sending. The
+          // same rule protects coordinator topics when their live snapshot is absent.
+          const errors = [
+            liveBotMembershipFailed
+              ? `实时 Bot 名单错误：${liveBotMembershipError instanceof Error ? liveBotMembershipError.message : String(liveBotMembershipError)}`
+              : '',
+            humanLookupError
+              ? `实时群成员名单错误：${humanLookupError instanceof Error ? humanLookupError.message : String(humanLookupError)}`
+              : '',
+          ].filter(Boolean);
+          const reason = errors.length > 0 ? ` ${errors.join('；')}` : '';
+          console.error(
+            `botmux send: 当前已验证派单/协调话题无法确认显式 --mention 目标不是派单 Bot 或真人`
+            + `（${remainingUnproven.join('、')}）。为避免错误唤醒或误 @，本次未发送。`
+            + `请先让目标身份进入当前 App 的 cross-ref，再原样重试。${reason}`,
+          );
+          process.exit(1);
+        }
       }
     }
     if (liveBotMembershipFailed) {
       // Outside coordinator/verified-dispatch topics an explicit target is
       // intentional even when bot-ness is unknown. Keep it executable in the
       // body rather than emitting a footer-only card the receiver suppresses.
-      for (const openId of unprovenExplicit) bodyBotOpenIds.add(openId);
+      // Targets positively confirmed as human members stay on the human path.
+      for (const openId of unprovenExplicit) {
+        if (!confirmedHumanOpenIds.has(openId)) bodyBotOpenIds.add(openId);
+      }
     }
     const allowedHumanOpenIds = new Set<string>();
     if (topicRoot && coordinator && !noMention) {
@@ -17518,7 +17577,7 @@ async function cmdSend(
         // The current reply target is per-turn identity evidence independent of
         // the learned cross-ref. Unless explicitly human, do not promote that
         // possible dispatcher into a body @ inside the verified dispatch topic.
-        openId !== replyTargetSenderOpenId || replyTargetSenderIsBot === false);
+        openId !== replyTargetSenderOpenId || confirmedHumanOpenIds.has(openId));
       // 派单 Bot 在本话题里已有会话时照常寻址：@ 落到这个现有会话，不会另起无上下文会话。
       // 只在这条消息确实 @ 了派单 Bot 时才读会话，且读此刻的状态而不是前段的 allSessions
       // （那份快照读在图片上传等等待之前）
@@ -24826,6 +24885,11 @@ function getVersion(): string {
 }
 
 const command = process.argv[2];
+if (command === 'tmates-runner') {
+  logger.setSilent(true);
+  await (await import('./tmates-runner.js')).runTMates();
+  process.exit(0);
+}
 
 let sendPreflight: SendPreflight | undefined;
 if (command === 'send') {
@@ -26038,7 +26102,7 @@ async function runPluginCommandByName(rawCommand: string, commandArgs: string[])
 const LARK_FACING_COMMANDS = new Set([
   'input-capture', 'send', 'post', 'dispatch', 'card', 'create-group', 'history', 'quoted', 'bots', 'grant', 'react', 'thread', 'interaction-context',
   'tabs', 'top-notice',
-  'vc-agent', 'report', 'actor', 'auth',
+  'vc-agent', 'report', 'actor', 'auth', 'oncall',
 ]);
 // `botmux send` in a native gateway (WeCom) session: that session has no Lark
 // transport, so the gate below would refuse it — but its gateway delivers what
@@ -26895,6 +26959,18 @@ switch (command) {
   }
   case 'dispatch': await cmdDispatch(process.argv.slice(3)); break;
   case 'assign':   await cmdAssign(process.argv.slice(3)); break;
+  case 'oncall': {
+    const { oncallReportCommand } = await import('./cli/oncall-report.js');
+    process.exitCode = await oncallReportCommand(process.argv.slice(3), payload => {
+      const sid = process.env.BOTMUX_SESSION_ID;
+      const appId = process.env.BOTMUX_LARK_APP_ID;
+      const discovered = (() => { try { return appId ? findDaemon(appId)?.ipcPort : undefined; } catch { return undefined; } })();
+      const port = resolveDaemonIpcPort(discovered, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (!sid || !port) throw new Error('no_session');
+      return postSessionCliIpc(port, sid, 'oncall-trace', payload, AbortSignal.timeout(10000));
+    });
+    break;
+  }
   case 'report': await cmdReport(process.argv.slice(3)); break;
   case 'grant': await cmdExactChatGrant(process.argv.slice(3)); break;
   case 'create-group': await cmdCreateGroup(process.argv.slice(3)); break;
@@ -26956,6 +27032,7 @@ switch (command) {
       pkgRoot: PKG_ROOT,
       configDir: CONFIG_DIR,
       logDir: LOG_DIR,
+      version: getVersion(),
       // The boot hook must carry the user's LOGIN-shell PATH — the CLI's own
       // PATH may be narrower (a session), and a narrower PATH would delete
       // the user's tool dirs from the unit.

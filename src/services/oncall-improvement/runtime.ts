@@ -26,8 +26,9 @@ import { withFileLock, FileLockTimeoutError } from '../../utils/file-lock.js';
 import { logger } from '../../utils/logger.js';
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
+import { getSessionFresh, listSessionsStrict } from '../session-store.js';
+import { expireOncallTraces } from '../oncall-trace-view.js';
 import { recordOncallSkillPublication } from '../oncall-trace.js';
-import { listSessionsStrict } from '../session-store.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, prepareImprovementTargets, selectImprovementChats, currentBotCliConfigReason, currentBotCliUnavailableReason, type AnalyzerProvider, type DroppedEdit } from './analyzer.js';
 import { applyImprovement, improvementSkillCandidates, readImprovementTargets, recoverImprovement, rollbackImprovement } from './apply.js';
@@ -669,7 +670,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             analyze: async (system, payload, analysisSignal) => {
               if (!valid(epoch, owner)) throw new Error('authority_changed');
               // Follow the Bot's live launch for each model call, including directory selection.
-              const active = settings.analyzer.kind === 'bot-cli'
+              const active = settings.analyzer.kind === 'bot-cli' || (process.platform === 'darwin' && settings.analyzer.kind === 'isolated-cli')
                 ? deps.analyzer(settings.analyzer, deps.bot(), dataDir, () => {
                   if (!valid(epoch, owner)) throw new Error('authority_changed');
                   return deps.bot();
@@ -683,6 +684,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
             to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
             read: check.read, protection, signal,
+            traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
             selectExpansionChats: expansion
               ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
               : undefined });
@@ -723,7 +725,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
               const ids = new Set(edits.flatMap(edit => edit.evidenceIds));
               store.addProposal(state, { id: runId, version: sha256(JSON.stringify(edits)), nonce: randomUUID(),
                 epoch, owner, createdAt: deps.now(), state: 'pending', edits, coverage,
-                evidence: evidence.filter(e => ids.has(e.id)).map(({ text: _text, context: _context, ...ref }) => ref),
+                evidence: evidence.filter(e => ids.has(e.id))
+                  .map(({ text: _text, context: _context, archivedTrace: _archive, ...ref }) => ref),
                 notification: { state: 'pending' }, ...(dropped.length ? { dropped: dropped.slice(0, 12) } : {}) });
               store.enqueueResult(state, state.run, owner, { proposal: true });
             } else {
@@ -1086,7 +1089,23 @@ export function startOncallImprovement(appId: string, dataDir: string) {
   const timer = setInterval(tick, 5000);
   timer.unref?.();
   tick();
-  return { stop() { clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
+  let sweeping = false;
+  let stopped = false;
+  const sweep = async () => {
+    if (sweeping || stopped) return;
+    sweeping = true;
+    try {
+      const bot = getBot(appId).config;
+      if (bot.defaultOncall?.traceRetentionDays) {
+        await expireOncallTraces(bot, listSessionsStrict(), id => stopped || getBot(appId).config !== bot ? undefined : getSessionFresh(id), Date.now());
+      }
+    } catch { logger.warn('[oncall-trace] retention check unavailable'); }
+    finally { sweeping = false; }
+  };
+  const retention = setInterval(sweep, 3600_000);
+  retention.unref?.();
+  void sweep();
+  return { stop() { stopped = true; clearInterval(retention); clearInterval(timer); runtime.stop(); if (runtimes.get(appId) === runtime) runtimes.delete(appId); } };
 }
 
 export async function saveOncallImprovementConfig(appId: string, owner: string, raw: unknown) {
