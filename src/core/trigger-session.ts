@@ -35,6 +35,8 @@ import * as idempotencyStore from '../services/idempotency-store.js';
 import * as groupsStore from '../services/groups-store.js';
 import * as oncallStore from '../services/oncall-store.js';
 import { randomUUID } from 'node:crypto';
+import { emitPluginObservationLazy } from './plugins/observations/dispatcher.js';
+import { buildTriggerSessionObservation } from './plugins/observations/emitters.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
 import { getBot, getStrictOwnerOpenId, ownerUnionIdVerdict, effectiveDefaultWorkingDir, LarkTransportDisabledError } from '../bot-registry.js';
 import { isNativeGatewayCoreProcess } from './runtime-mode.js';
@@ -115,6 +117,7 @@ export interface TriggerSessionInternalOptions {
   creatorBirthAlarm?: string;
   /** Text entered by the authenticated operator, delivered as native user input. */
   operatorMessage?: string;
+  dashboardOperator?: { sender?: ResolvedSender; /** Verified ownerless/anonymous Dashboard turn: must not inherit persisted owner identity. */ anonymous?: boolean };
   operatorAttachments?: LarkAttachment[];
   operatorCorrection?: true;
   /** Reject a host-only event before reserving its at-most-once turn lease. */
@@ -994,23 +997,24 @@ function waitForSessionFinalOutput(
         resolve({ ok: false, triggerId, errorCode: 'trigger_failed', error: err.message });
       },
     };
+    const backgroundHistory = isHistoryInput(triggerId) && !!onLateFinalOutput && !!onLateFailure;
+    const retainOutcomeSink = () => {
+      waiter.resolve = (text: string) => {
+        onLateFinalOutput?.(text);
+        settled = true;
+        drop();
+      };
+      waiter.reject = (error: Error) => {
+        onLateFailure?.(error);
+        settled = true;
+        drop();
+      };
+    };
     const onTimeout = () => {
       if (settled) return;
       if (onLateFinalOutput || onLateFailure) {
-        // Keep the exact duty-turn sink alive after the synchronous caller has
-        // gone. A final/failure must persist before the worker IPC is acked;
-        // throwing leaves this expired waiter available for a replay.
         waiter.expired = true;
-        waiter.resolve = (text: string) => {
-          onLateFinalOutput?.(text);
-          settled = true;
-          drop();
-        };
-        waiter.reject = (error: Error) => {
-          onLateFailure?.(error);
-          settled = true;
-          drop();
-        };
+        retainOutcomeSink();
       } else {
         settled = true;
         drop();
@@ -1021,16 +1025,17 @@ function waitForSessionFinalOutput(
       if (settled || waiter.started) return;
       waiter.started = true;
       waiter.createdAt = Date.now();
-      timer = setTimeout(onTimeout, timeoutMs);
+      if (!backgroundHistory) timer = setTimeout(onTimeout, timeoutMs);
     };
     ds.pendingWaitPromises!.set(triggerId, waiter);
     try {
       if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'wait' });
-      // Private duty turns can sit behind a long ordinary turn. Only their
-      // worker-start signal consumes the response budget; other HTTP waits keep
-      // the legacy admission-based timing unchanged.
+      // Dashboard history acknowledges dispatch and persists the worker outcome
+      // by turn ID, independently of both the browser and HTTP wait budgets.
+      if (backgroundHistory) retainOutcomeSink();
       if (!isDutyTurn(triggerId) || (!onLateFinalOutput && !onLateFailure)) waiter.start();
       dispatchTurn();
+      if (backgroundHistory) resolve({ ok: true, triggerId, action: 'queued' });
     } catch (err) {
       settled = true;
       if (timer) clearTimeout(timer);
@@ -1228,6 +1233,7 @@ function buildExistingSessionContent(
   owner?: ResolvedSender,
   rootMessageId?: string,
   attachments?: LarkAttachment[],
+  dashboardOperator?: TriggerSessionInternalOptions['dashboardOperator'],
 ) {
   ensureSessionWhiteboard(ds);
   const botCfg = getBot(larkAppId).config;
@@ -1248,9 +1254,11 @@ function buildExistingSessionContent(
     sessionBackendType: ds.session.backendType,
     promptInjection: sessionPromptInjection(ds),
     turnId,
+    ...(owner || dashboardOperator ? { sender: owner ?? dashboardOperator?.sender, messageLocation: { rootMessageId } } : {}),
+    // An explicitly ownerless Dashboard turn has no verified person; stop the
+    // Super-Agent context builder from inheriting the persisted owner.
+    ...(dashboardOperator?.anonymous ? { suppressPersistedSenderFallback: true as const } : {}),
     ...(owner ? {
-      sender: owner,
-      messageLocation: { rootMessageId },
       trustedCaller: { requestLarkAppId: larkAppId, requestUserOpenId: owner.openId, senderType: 'user' },
     } : {}),
   });
@@ -1372,7 +1380,8 @@ async function dispatchSessionTurn(
   const stableTurnId = internal?.stableTurnId?.trim();
   const ownerActor = req.actor === 'owner';
   const runAs = req.runAs;
-  const hostInstructionOnly = ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
+  const dashboardOperator = internal?.dashboardOperator;
+  const hostInstructionOnly = !!dashboardOperator || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
@@ -1556,7 +1565,7 @@ async function dispatchSessionTurn(
 
   const dryRun = !!req.options?.dryRun;
   const dutyTurn = isDutyTurn(triggerId);
-  const privateHistory = ownerActor && dutyTurn;
+  const privateHistory = (ownerActor || !!dashboardOperator) && dutyTurn;
   // Only the authenticated dashboard marks a private turn as a queued
   // correction. The directive is for Botmux and never part of the prompt.
   const operatorCorrection = dutyTurn && req.instruction && internal?.operatorCorrection === true
@@ -2045,7 +2054,13 @@ async function dispatchSessionTurn(
         };
       }
       const live = !!target.worker && !target.worker.killed;
-      if (owner && hasQueuedActivationAdmissionGate(target)) {
+      // A named co-manager turn is a named-person input too: it must hit the
+      // same pre-dispatch rejection while activation is pending instead of
+      // being durably admitted into the activation tail (which would later
+      // deliver it with the wrong opening context). The explicitly anonymous
+      // ownerless case keeps the legacy tail behavior.
+      const namedDashboardOperatorOpenId = dashboardOperator?.sender?.openId;
+      if ((owner || namedDashboardOperatorOpenId) && hasQueuedActivationAdmissionGate(target)) {
         return { ok: false, triggerId, errorCode: 'session_not_runnable', error: 'wait for the session activation to complete before sending as a named person' };
       }
       if (!live && (target.pendingRepo || target.initialStartPending
@@ -2099,7 +2114,7 @@ async function dispatchSessionTurn(
 
     const workerIsLive = !!target.worker && !target.worker.killed;
     const replyAnchor = target.currentReplyTarget ?? target.session.currentReplyTarget;
-    const ownerRoot = owner
+    const ownerRoot = owner || dashboardOperator
       ? (sharedTopicRootId ?? (target.scope === 'thread' ? target.session.rootMessageId : replyAnchor?.rootMessageId))
       : undefined;
     let content: ReturnType<typeof buildExistingSessionContent>;
@@ -2107,7 +2122,8 @@ async function dispatchSessionTurn(
       if (!owner) stageTriggerReadModel(target, req, triggerId, undefined, sharedTopicRootId);
       content = buildExistingSessionContent(
         target, prompt, larkAppId, chatId, codexAppText, codexAppApplicationContext,
-        owner && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext, triggerId, owner, ownerRoot, internal?.operatorAttachments,
+        (owner || dashboardOperator) && hostInstructionOnly ? renderInboundMessageLocation({ rootMessageId: ownerRoot }) : codexAppMessageContext,
+        triggerId, owner, ownerRoot, internal?.operatorAttachments, dashboardOperator,
       );
     } catch (err) {
       withdrawSharedTopicSeed();
@@ -2831,6 +2847,7 @@ async function dispatchSessionTurn(
     // synchronously accepted it. This is both the route reservation and the
     // retry payload if a write-ahead hook/fork throws before acceptance.
     newDs.pendingPrompt = prompt;
+    newDs.pendingPromptEnqueuedAt = now;
     newDs.pendingCodexAppText = codexAppText;
     newDs.pendingCodexAppApplicationContext = codexAppApplicationContext || undefined;
     newDs.pendingCodexAppMessageContext = codexAppMessageContext;
@@ -3089,6 +3106,7 @@ async function dispatchSessionTurn(
   // HTTP options.steer on a FRESH turn marks the opening root as steerable
   // (codex canSteer requires the root itself to be positively authorized), so a
   // later follow-up can natively turn/steer into it. No-op for non-codex CLIs.
+  if (newDs.pendingPromptEnqueuedAt !== undefined) promptInput.enqueuedAt = newDs.pendingPromptEnqueuedAt;
   if (steerRequested) promptInput.codexAppSteerable = true;
   try {
     if (runAsPerson) {
@@ -3122,6 +3140,7 @@ async function dispatchSessionTurn(
   const releaseInitialReservation = (): void => {
     newDs.initialStartPending = false;
     newDs.pendingPrompt = undefined;
+    newDs.pendingPromptEnqueuedAt = undefined;
     newDs.pendingCodexAppText = undefined;
     newDs.pendingCodexAppApplicationContext = undefined;
     newDs.pendingCodexAppMessageContext = undefined;
@@ -3473,5 +3492,28 @@ export async function triggerSessionTurn(
     result.steer = true;
   }
   if (req.actor === 'owner' && result.ok) result.actor = req.actor;
+  const isPrivateGuidanceTurn = internal?.persistInputHistory === false
+    || req.source.connectorId === 'duty-sessions'
+    || (typeof result.triggerId === 'string' && isDutyTurn(result.triggerId));
+  const alreadySettledAsyncDurable = (() => {
+    if (req.options?.asyncReturnSessionId !== true || !result.triggerId) return false;
+    const sessionId = result.target?.sessionId ?? req.target.sessionId;
+    if (!sessionId) return false;
+    try {
+      const persisted = asyncTriggerStore.lookup(sessionId, result.triggerId);
+      return !!persisted && persisted.result.status !== 'pending';
+    } catch {
+      return false;
+    }
+  })();
+  if (
+    !isPrivateGuidanceTurn
+    && !alreadySettledAsyncDurable
+    && req.options?.dryRun !== true
+    && result.idempotent !== true
+    && !(req.options?.asyncReturnSessionId === true && result.ok && result.action === 'queued')
+  ) {
+    emitPluginObservationLazy(deps.larkAppId, 'trigger.result', () => buildTriggerSessionObservation(req, result));
+  }
   return result;
 }

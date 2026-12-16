@@ -1424,32 +1424,45 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
   white-space: nowrap;
 }
 
-.resource-pill.accent {
+.resource-pill.accent,
+.resource-pill.is-accent {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border-soft));
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   color: var(--accent);
 }
 
 .resource-pill.accent > b,
-.resource-pill.accent .resource-reasons {
+.resource-pill.accent > strong,
+.resource-pill.accent .resource-reasons,
+.resource-pill.is-accent > b,
+.resource-pill.is-accent > strong,
+.resource-pill.is-accent .resource-reasons {
   color: var(--accent);
 }
 
-.resource-pill.ok {
+.resource-pill.ok,
+.resource-pill.is-ok {
   border-color: color-mix(in srgb, var(--success) 34%, var(--border-soft));
   background: color-mix(in srgb, var(--success) 9%, transparent);
 }
 
-.resource-pill.ok > b {
+.resource-pill.ok > b,
+.resource-pill.ok > strong,
+.resource-pill.is-ok > b,
+.resource-pill.is-ok > strong {
   color: var(--success);
 }
 
-.resource-pill.warn {
+.resource-pill.warn,
+.resource-pill.is-warn {
   border-color: color-mix(in srgb, var(--warning) 40%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 10%, transparent);
 }
 
-.resource-pill.warn > b {
+.resource-pill.warn > b,
+.resource-pill.warn > strong,
+.resource-pill.is-warn > b,
+.resource-pill.is-warn > strong {
   color: var(--warning);
 }
 
@@ -5627,6 +5640,58 @@ input.row-select,
   width: min(520px, calc(100vw - 32px));
 }
 
+.bd-hosted-transport {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 16px 20px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface-muted);
+}
+
+.bd-hosted-transport > div {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bd-hosted-transport small {
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.bd-hosted-transport > button {
+  flex: 0 0 auto;
+}
+
+.revert-direct-console-link {
+  width: fit-content;
+}
+
+.revert-direct-force {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--warning);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.revert-direct-force input {
+  flex: 0 0 auto;
+  margin-top: 3px;
+}
+
+@media (max-width: 560px) {
+  .bd-hosted-transport {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}
+
 .onboarding-card {
   display: grid;
   gap: 12px;
@@ -9799,16 +9864,20 @@ body.theme-menu-open .topbar-status-pop {
   opacity: 0.65;
   transition: transform 140ms ease;
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .connection-status::after,
 body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after {
   transform: translateY(-35%) rotate(225deg);
 }
+/* 弹层 portal 到 body：fixed + 行内 top/left 由 getBoundingClientRect 计算并夹紧，
+   不再挂在 .topbar-status-menu 的绝对定位上下文里，避免被移动端顶栏下方的导航栏
+   堆叠上下文遮挡或被 overflow 裁切。max-height 同样由 JS 按视口剩余高度给出。 */
 .topbar-status-pop {
-  position: absolute;
-  top: calc(100% + 10px);
-  left: 50%;
-  z-index: 70;
+  position: fixed;
+  z-index: 2000;
   width: 300px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 78px;
   align-items: center;
@@ -9823,30 +9892,27 @@ body:not(.theme-menu-open) .topbar-status-menu.is-open .connection-status::after
   transform-origin: top right;
   opacity: 0;
   pointer-events: none;
-  translate: -50% 0;
   transform: translateY(4px) scale(.98);
   transition:
     opacity var(--t-fast),
     transform var(--t-fast);
 }
-body:not(.theme-menu-open) .topbar-status-menu.topbar-status-auto-open .topbar-status-pop,
-body:not(.theme-menu-open) .topbar-status-menu.is-open .topbar-status-pop {
+body:not(.theme-menu-open) .topbar-status-pop.is-open {
   opacity: 1;
   pointer-events: auto;
   transform: none;
 }
-@media (hover: hover) {
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .connection-status::after,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .connection-status::after {
-    transform: translateY(-35%) rotate(225deg);
-  }
-
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):hover .topbar-status-pop,
-  body:not(.theme-menu-open) .topbar-status-menu:not(.suppress-hover):has(.topbar-status-pop:hover) .topbar-status-pop {
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-  }
+/* 触发按钮上的无打扰 attention 指示点：不再自动弹层，只在有待处理项时给一个安静信号。 */
+.topbar-status-attention-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--warning);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 70%, transparent);
+  flex: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .topbar-status-pop { transition: none; }
 }
 .topbar-attention-notice {
   grid-column: 1 / -1;
@@ -31506,7 +31572,10 @@ button.skills-issue-badge:hover {
    内边距是关键：它把**裁切框**（padding box）撑得比行框大，净空不再取决于字体度量，
    换任何一套中文字体都还剩 ≥1px。改这些数之前先跑 glyphscan 逐像素体检。 */
 .wb-session-title { overflow: hidden; color: var(--wb-text); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.wb-session-meta { display: flex; justify-content: space-between; gap: 6px; min-width: 0; color: var(--text-3); font-size: 11px; }
+.wb-session-meta { display: flex; align-items: center; min-width: 0; color: var(--text-3); font-size: 11px; line-height: 16px; }
+.wb-session-meta > :is(.wb-session-kind, .wb-session-reason) { margin-inline-end: 8px; }
+.wb-session-meta > time { padding-inline-start: 8px; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent, .wb-session-runtime):has(+ .wb-unread-dot) { margin-inline-end: 8px; }
 /* meta 行每一格都是 flex 拉伸项，高度由行里最高的那个（徽标 18px）定；给它们加
    1px 上下内边距只是把行框在**既有高度内**往里缩，meta 行总高不变，不吃预算。 */
 .wb-session-meta > span:not(.wb-session-kind) {
@@ -31515,8 +31584,18 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.wb-session-meta time { flex: none; padding-block: 1px; }
-.wb-session-reason { color: var(--wb-warning); }
+.wb-session-meta time { flex: none; padding-block: 1px; margin-left: auto; }
+.wb-session-reason { color: var(--wb-warning); max-width: 42%; }
+.wb-session-chat { color: var(--text-2); font-weight: 500; }
+.wb-session-meta .wb-session-runtime { flex-shrink: 0; max-width: 52%; }
+.wb-session-meta > :is(.wb-session-chat, .wb-session-agent) + :is(.wb-session-agent, .wb-session-runtime)::before {
+  content: ' · ';
+  white-space: pre;
+}
+/* The virtualizer adds 18px when the rail is narrow. Share the two gaps. */
+.wb-session-row .wb-session-copy:has(.wb-session-extra) { gap: 2px; }
+.wb-session-meta.wb-session-extra { min-height: 18px; }
+.wb-session-extra .wb-session-runtime { max-width: 78%; }
 .wb-session-empty { position: absolute; inset: 60px 8px auto; color: var(--wb-faint); text-align: center; }
 
 /* 分栏带整条透明，只留中间一颗握把。原来这 5px 是一条实色带（比会话栏底色还亮，
@@ -32396,9 +32475,6 @@ body:has(.workbench-route-host) { min-width: 0; }
      净空恒 ≥1px。nowrap 仍要保留：两个字的徽标不能折行。 */
   white-space: nowrap;
 }
-/* meta 行是 space-between 的两栏（描述 | 时间）。插进徽标就变成三栏，自由空间
-   会被均分到徽标和描述之间。让描述吃掉剩余空间，恢复「左对齐 + 时间靠右」。 */
-.wb-session-kind + span { margin-right: auto; }
 
 /* 定位成功后的短暂确认态 */
 .wb-session-row-action.is-locate.is-located { color: var(--ok); }
@@ -32419,11 +32495,9 @@ body:has(.workbench-route-host) { min-width: 0; }
   border-radius: 50%;
   background: var(--wb-accent);
 }
-/* meta 行原本靠 space-between 撑成「描述 | 时间」两栏，插进未读点就成了三栏，
-   没有类型徽标的行会把点甩到行中间。让第一栏（没有徽标时就是描述本身）吃掉
-   剩余空间，点和时间就永远贴在右边。有徽标的行由上面的 .wb-session-kind + span
-   规则负责，两条规则互斥，任何一行都只会有一个 auto 外边距。 */
-.wb-session-meta > span:first-child:not(.wb-session-kind) { margin-right: auto; }
+/* 未读点和时间一起靠右。 */
+.wb-session-meta .wb-unread-dot { margin-left: auto; }
+.wb-session-meta .wb-unread-dot + time { margin-left: 0; }
 
 /* 分组维度下拉：和栏头的收起按钮同一套线条语言（透明底 + 1px 描边 + 24px 高）。
    全站的 select 基线规则（min-height 34px / padding 7px 11px / 右侧 30px 留给箭头）
@@ -32634,6 +32708,13 @@ body:has(.workbench-route-host) { min-width: 0; }
     border-radius: 0;
     font-size: 12px;
   }
+  /* 选中时操作按钮常驻，给最下面的模型和思考强度留出完整一行。 */
+  .wb-session-row:has(.wb-session-extra) .wb-session-row-actions {
+    top: 3px;
+    transform: none;
+    height: 44px;
+  }
+  .wb-session-row:has(.wb-session-extra) .wb-session-row-actions > * { height: 44px; }
 }
 
 /* ⋯ 菜单：`⋯` 是单按钮，不套容器底板 —— 给一个按钮加一个盒子只是多一块噪声。
@@ -39762,6 +39843,10 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
 .oc-board .oc-path label { display: grid; gap: 8px; min-width: 0; }
 .oc-board .oc-path input { min-width: 0; width: 100%; box-sizing: border-box; font: 12px/1.5 ui-monospace,monospace; }
 .oc-board .oc-path :is(input,.btn-sm) { height: 34px; border-radius: 8px; padding: 6px 10px; }
+.oc-board .oc-followup { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 4px 0 10px; }
+.oc-board .oc-followup label { display: grid; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); }
+.oc-board .oc-followup input { min-width: 0; width: 100%; box-sizing: border-box; height: 34px; border-radius: 8px; padding: 6px 10px; font: 12px/1.5 ui-monospace,monospace; }
+@media (max-width: 560px) { .oc-board .oc-followup { grid-template-columns: 1fr; } }
 .oc-board .oc-sheet:has(.oc-trace-info) {
   width: min(664px,100vw); overscroll-behavior: contain; --trace-inset: clamp(18px, 3vw, 34px);
 }
@@ -39973,3 +40058,50 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   font-size: 14px; border: 1px solid var(--border); padding: 12px 14px; border-radius: 9px; color: var(--fg); background: var(--surface);
 }
 .oc-board .oc-prompt-footer [role=status] { color: var(--success); }
+
+/* 路由页错误边界（#5110）：页面渲染/effect 抛错时的可恢复面板，替代白屏。 */
+.page-error {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 48px 24px;
+}
+.page-error-card {
+  width: 100%;
+  max-width: 720px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 24px;
+  box-sizing: border-box;
+}
+.page-error-title { margin: 0 0 8px; font-size: 18px; color: var(--fg); }
+.page-error-desc { margin: 0 0 16px; color: var(--muted); line-height: 1.6; }
+.page-error-detail {
+  margin: 0 0 16px;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-2);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+}
+.page-error-actions { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+
+.session-injection-update { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.session-injection-update > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }
+.session-injection-result { margin-top: 12px; }
+.session-injection-result p { margin: 6px 0; }
+
+.session-injection-fleet { margin: 8px 0 16px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.session-injection-fleet-all { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.session-injection-fleet-bots { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 16px; margin: 8px 0; max-height: 220px; overflow-y: auto; }
+.session-injection-fleet-bots label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+.session-injection-fleet-mode { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.session-injection-fleet > [aria-live] { max-height: 280px; overflow-y: auto; overflow-wrap: anywhere; }

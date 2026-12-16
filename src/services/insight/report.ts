@@ -1,11 +1,13 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { basename, isAbsolute, relative } from 'node:path';
+import { statSafeRegularFile } from '../safe-transcript-open.js';
 import { resolveSessionTranscriptPath, type ResolvedTranscriptPath } from '../transcript-resolver.js';
 import { isReadPhase, isWritePhase, isInteractiveWaitTool } from './classify.js';
 import { buildSubagentLanes } from './subagent-reader.js';
 import { parseAntigravityInsight } from './antigravity-span-reader.js';
 import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
+import { parseQoderInsight } from './qoder-span-reader.js';
 import { FULL_PROMPT_MAX } from './prompt.js';
 import { safeErrorMessage, toSafeSpan } from './redact.js';
 import type {
@@ -72,7 +74,7 @@ const MAX_OVERVIEW_LIMIT = 500;
 const DEFAULT_SLOW_THRESHOLD_MS = 60_000;
 const DIAGNOSTIC_TARGET_CAP = 100;
 const SEVERITY_ORDER: Record<InsightSeverity, number> = { bad: 0, warn: 1, info: 2 };
-const SUPPORTED_CLI_IDS = new Set(['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity']);
+const SUPPORTED_CLI_IDS = new Set(['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity', 'qodercli']);
 // Sized above MAX_OVERVIEW_LIMIT so a single overview pass doesn't evict its own
 // earlier sessions (FIFO thrash), defeating the parse-cache amortization.
 const PARSE_CACHE_MAX = 600;
@@ -171,24 +173,23 @@ function parseForKind(kind: string, path: string, opts: InsightReaderOptions = {
   if (kind === 'claude') return parseClaudeInsight(path, opts);
   if (kind === 'codex' || kind === 'traex') return parseCodexInsight(path, opts);
   if (kind === 'antigravity') return parseAntigravityInsight(path, opts);
+  if (kind === 'qoder-jsonl') return parseQoderInsight(path, opts);
   return null;
 }
 
 function isSupportedTranscriptKind(kind: string): boolean {
-  return kind === 'claude' || kind === 'codex' || kind === 'traex' || kind === 'antigravity';
+  return kind === 'claude' || kind === 'codex' || kind === 'traex' || kind === 'antigravity' || kind === 'qoder-jsonl';
 }
 
-function cachedParseForKind(kind: string, path: string): InsightParseResult | null {
-  let key: string;
-  try {
-    const st = statSync(path);
-    key = `${kind}:${path}:${st.mtimeMs}:${st.size}`;
-  } catch {
-    key = `${kind}:${path}:missing`;
+function cachedParseForKind(kind: string, path: string, writableTreeRoot?: string): InsightParseResult | null {
+  const st = statSafeRegularFile(path, writableTreeRoot);
+  if (!st) {
+    throw new Error(`refusing to parse unsafe or non-regular transcript: ${path}`);
   }
+  const key = `${kind}:${writableTreeRoot ?? ''}:${path}:${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
   const hit = parseCache.get(key);
   if (hit) return hit;
-  const parsed = parseForKind(kind, path);
+  const parsed = parseForKind(kind, path, writableTreeRoot ? { writableTreeRoot } : {});
   if (!parsed) return null;
   if (parseCache.size >= PARSE_CACHE_MAX && !parseCache.has(key)) {
     const oldest = parseCache.keys().next().value;
@@ -1074,7 +1075,10 @@ function resolveAndParseForPrompt(
   if (!isSupportedTranscriptKind(resolved.kind)) return { error: 'unsupported_cli' };
   if (!existsSync(resolved.path)) return { error: 'transcript_missing' };
   try {
-    const parsed = parseForKind(resolved.kind, resolved.path, readerOpts);
+    const parsed = parseForKind(resolved.kind, resolved.path, {
+      ...readerOpts,
+      ...(resolved.writableTreeRoot ? { writableTreeRoot: resolved.writableTreeRoot } : {}),
+    });
     if (!parsed) return { error: 'unsupported_cli' };
     return { parsed, kind: resolved.kind };
   } catch {
@@ -1180,7 +1184,7 @@ export function buildSafeInsightReport(q: InsightReportQuery, opts: BuildInsight
 
   let parsed: InsightParseResult;
   try {
-    const maybe = cachedParseForKind(resolved.kind, resolved.path);
+    const maybe = cachedParseForKind(resolved.kind, resolved.path, resolved.writableTreeRoot);
     if (!maybe) return unsupported(q, detail, parsedAt, 'unsupported_cli');
     parsed = maybe;
   } catch {
@@ -1235,7 +1239,11 @@ export function buildSafeInsightReport(q: InsightReportQuery, opts: BuildInsight
     // Route through the shared parse cache so repeated detail fetches don't re-read
     // unchanged sub-agent transcripts.
     if (resolved.kind === 'claude') {
-      const lanes = buildSubagentLanes(resolved.path, p => cachedParseForKind('claude', p));
+      const lanes = buildSubagentLanes(
+        resolved.path,
+        p => cachedParseForKind('claude', p, resolved.writableTreeRoot),
+        { writableTreeRoot: resolved.writableTreeRoot },
+      );
       if (lanes.length) report.subagents = lanes;
     }
   }

@@ -58,7 +58,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, unwrapParagraphWrappedText, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -3135,6 +3135,58 @@ function hasChatGrant(larkAppId: string, chatId: string | undefined, openId: str
   return grantNotExpired(larkAppId, 'chat', chatId, openId, chatQuotaKey(chatId, openId));
 }
 
+/** 授权 key 既无额度记录也无有效期（永久不限额）。 */
+function isUnmeteredGrantKey(larkAppId: string, grantKey: string): boolean {
+  return !getBot(larkAppId).config.quotaState?.[grantKey] && getGrantExpiresAt(larkAppId, grantKey) === undefined;
+}
+
+interface GlobalGrantCandidate {
+  quotaKey: string;
+  unmetered: boolean;
+}
+
+interface ChatGrantCandidate {
+  quotaKey: string;
+}
+
+/**
+ * per-user 授权的唯一优先级（纯判定）：永久不限额 global → 来源 chat → 有限 global。
+ * 候选是否存在、是否过期由调用方实时构造；会话群额外传 originChatId，保证切到
+ * 来源 chat 后的扣费与耗尽撤销仍落在来源 DM，而不是新会话群。
+ */
+function selectGrantTalkByPrecedence(
+  globalGrant: GlobalGrantCandidate | undefined,
+  chatGrant: ChatGrantCandidate | undefined,
+  originChatId?: string,
+): TalkEvaluation | undefined {
+  if (globalGrant?.unmetered) {
+    return { allowed: true, reason: 'globalGrant', quotaKey: globalGrant.quotaKey };
+  }
+  if (chatGrant) {
+    return {
+      allowed: true,
+      reason: 'chatGrant',
+      quotaKey: chatGrant.quotaKey,
+      ...(originChatId ? { grantChatId: originChatId } : {}),
+    };
+  }
+  if (globalGrant) return { allowed: true, reason: 'globalGrant', quotaKey: globalGrant.quotaKey };
+  return undefined;
+}
+
+function currentGlobalGrantCandidate(larkAppId: string, openId: string | undefined): GlobalGrantCandidate | undefined {
+  if (!openId || !hasGlobalGrant(larkAppId, openId)) return undefined;
+  const quotaKey = globalQuotaKey(openId);
+  return { quotaKey, unmetered: isUnmeteredGrantKey(larkAppId, quotaKey) };
+}
+
+function currentChatGrantCandidate(
+  larkAppId: string, chatId: string | undefined, openId: string | undefined,
+): ChatGrantCandidate | undefined {
+  if (!chatId || !openId || !hasChatGrant(larkAppId, chatId, openId)) return undefined;
+  return { quotaKey: chatQuotaKey(chatId, openId) };
+}
+
 /** 全局对话授权命中判断（人/bot 通用，仅用于 canTalk / bot 路由闸 —— 不给管理命令权）。 */
 function hasGlobalGrant(larkAppId: string, openId: string | undefined): boolean {
   if (!openId || !getBot(larkAppId).config.globalGrants?.includes(openId)) return false;
@@ -3172,10 +3224,11 @@ function oncallTalk(): TalkEvaluation {
  *   • reason 从 chatGrant/globalGrant 变成 oncall → restrictGrantCommands 这道闸静默失效。
  * 一条私聊即可确定性触发，且 oncall 绑定永久留存（onClose 默认 keep）。
  *
- * 因此这里改成：**只有群主（出生时那个 DM 用户）**被放行，且沿用出生时持久化下来的原授权
- * —— 原 quotaKey（同一个计数器）、原 reason（restrictGrantCommands 照旧判定）、原 chat 上的
- * 到期与撤销（hasChatGrant/hasGlobalGrant 每条消息实时复查，owner 一撤销/一过期立即失效）。
- * oncall 在会话群里退回它本来的职责：只解析 workingDir。
+ * 因此这里改成：**只有群主（出生时那个 DM 用户）**被放行。chat/global provenance
+ * 持久化的是授权来源位置（originChatId），不是终身固定计费 key：每条消息都实时复查
+ * 来源 chat 与 global，并与普通会话共用当前优先级；这样后补的永久 global 不会再被
+ * 残留 chat 额度盖住，global 撤销后也能回到来源 DM 上仍有效的 chat。其它 reason 仍
+ * 沿用出生 verdict；oncall 在会话群里退回它本来的职责：只解析 workingDir。
  *
  * 返回 undefined = 本腿不表态，继续按 evaluateTalk 的其余通用腿判定（但**不再回落 oncall**）。
  */
@@ -3195,25 +3248,15 @@ function evaluateSessionGroupTalk(
   const reason = (TALK_REASONS as readonly string[]).includes(entry.originReason ?? '')
     ? entry.originReason as TalkReason
     : undefined;
-  if (reason === 'chatGrant') {
-    // 实时复查来源私聊上的那条授权：撤销 / 到期都在这里生效（grantNotExpired 还会按
-    // **来源 chatId** 排一次条件式清理，不会误删别的 chat 的记录）。
+  if (reason === 'chatGrant' || reason === 'globalGrant') {
+    // 出生 reason 只证明这条会话群来自 per-user 授权；当前使用哪一条必须按来源 DM
+    // 重新判定，不能沿用 originQuotaKey。否则后补永久 global 仍被旧 chat 盖住，或
+    // global 耗尽撤销后在新群 chatId 上找不到来源 DM 的有效 chatGrant。
     const originChatId = entry.originChatId;
-    if (!originChatId || !hasChatGrant(larkAppId, originChatId, senderOpenId)) return undefined;
-    return {
-      allowed: true,
-      reason: 'chatGrant',
-      quotaKey: entry.originQuotaKey ?? chatQuotaKey(originChatId, senderOpenId),
-      grantChatId: originChatId,
-    };
-  }
-  if (reason === 'globalGrant') {
-    if (!hasGlobalGrant(larkAppId, senderOpenId)) return undefined;
-    return {
-      allowed: true,
-      reason: 'globalGrant',
-      quotaKey: entry.originQuotaKey ?? globalQuotaKey(senderOpenId),
-    };
+    if (!originChatId) return undefined;
+    const globalGrant = currentGlobalGrantCandidate(larkAppId, senderOpenId);
+    const chatGrant = currentChatGrantCandidate(larkAppId, originChatId, senderOpenId);
+    return selectGrantTalkByPrecedence(globalGrant, chatGrant, originChatId);
   }
   if (reason && reason !== 'none') {
     // 出生时就不带额度的来源（p2pOpen / open / allowedUser / teamMember …）：沿用原
@@ -3358,14 +3401,14 @@ export function evaluateTalk(
   // 但解析失败时也保持限制态, 不 fail-open。
   if (!botHasConfiguredAllowlist(bot)) return { allowed: true, reason: 'open' };
 
-  if (hasChatGrant(larkAppId, chatId, senderOpenId)) {
-    return { allowed: true, reason: 'chatGrant', quotaKey: chatQuotaKey(chatId!, senderOpenId!) };
-  }
-  // 全局对话授权（talk-only，人/bot 通用）：命中即在任意群放行，与 chatGrants 同级、不授 operate。
-  if (hasGlobalGrant(larkAppId, senderOpenId)) {
-    return { allowed: true, reason: 'globalGrant', quotaKey: globalQuotaKey(senderOpenId!) };
-  }
-  return { allowed: false, reason: 'none' };
+  // 不限额、不过期的全局对话授权优先于有额度的本群授权：否则旧的本群额度会盖住 owner
+  // 给的永久全局授权，额度用完即拒消息并撤销（跨机 bot 互聊场景）。有限额的全局授权维持原位。
+  // 永久 global 已胜出不读 chat：既不触发其过期清理，也保持“本群授权不删不改”。
+  const globalGrant = currentGlobalGrantCandidate(larkAppId, senderOpenId);
+  const chatGrant = globalGrant?.unmetered
+    ? undefined
+    : currentChatGrantCandidate(larkAppId, chatId, senderOpenId);
+  return selectGrantTalkByPrecedence(globalGrant, chatGrant) ?? { allowed: false, reason: 'none' };
 }
 
 
@@ -3499,13 +3542,21 @@ export interface AskCustomReplyCandidate {
  * 一致：让**判据本身**能被回归测试直接咬住。拦截命中后的鉴权仍在 broker 内由
  * canTalkChecker 判定，本函数不涉及权限。
  */
+/** Whether a pending ask permits free-text thread replies to settle it (defaults to true). */
+export function askAcceptsTextReply(ask: { allowTextReply?: boolean } | undefined): boolean {
+  return ask !== undefined && ask.allowTextReply !== false;
+}
+
 export function askCustomReplyCandidate(input: {
   senderOpenId: string | undefined;
   chatId: string | undefined;
   cmdContent: string;
   resourceCount: number;
   isWorkflowGrillTrigger: boolean;
+  /** When false (click-only ask), free-text replies must never be intercepted as answers. */
+  allowTextReply?: boolean;
 }): AskCustomReplyCandidate | undefined {
+  if (input.allowTextReply === false) return undefined;
   if (!input.senderOpenId || !input.chatId) return undefined;
   if (input.isWorkflowGrillTrigger) return undefined;
   if (input.resourceCount > 0) return undefined;
@@ -4111,6 +4162,9 @@ export interface RoutingContext {
   commandTrigger?: CommandTriggerMatch;
   /** This turn was triggered by a configured group message listener. */
   messageListener?: MessageListenerMatch;
+  /** True once a read-only plugin observation has been emitted for this admitted
+   *  inbound message, preventing duplicate emissions on canonical-owner reroutes. */
+  observationEmitted?: boolean;
   /** This turn arrived in another group's thread on a message sent by this
    *  bot's session in `sourceChatId` (follow-thread-at). */
   crossChatThreadFollowUp?: import('../../services/cross-chat-thread-binding.js').CrossChatFollowedThreadMatch;
@@ -4962,6 +5016,8 @@ export async function recoverIngressGapOnce(input: {
   /** 本次断线前几轮已经补完的会话容器，重试时跳过。 */
   doneChats?: Set<string>;
   pacer?: PrimaryRecoveryPacer;
+  /** 与原入口同一个会话归属判定（生产上是 handlers.isSessionOwner）。 */
+  isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
 }): Promise<IngressGapRecoveryResult> {
   const { larkAppId, window } = input;
   const signal = input.signal ?? new AbortController().signal;
@@ -4998,6 +5054,13 @@ export async function recoverIngressGapOnce(input: {
   }
   const isDeduped = (messageId: string) => hasClaimedMessage(larkAppId, messageId, Date.now(), { recoveryWindow24h: true })
     || isMessageTriggerClaimed(larkAppId, messageId);
+  // 群里没 @ 的话题回复落在本 bot 仍持有的话题会话（real-thread 路由的锚点即话题根）时，
+  // 原入口可能免 @ 接收：先交回原入口，由它照常判定 @ 策略、单人群放行、让路和准入；
+  // 其余仍按未 @ 跳过。
+  const mayContinueWithoutMention = (message: any): boolean => {
+    const threadReply = larkThreadReply(message);
+    return !!threadReply && (input.isSessionOwner?.(threadReply.rootMessageId, larkAppId) ?? false);
+  };
   const buffers = new Map<string, any[]>();
   const truncatedChats: string[] = [];
   const verdicts: IngressGapRecoveryResult['verdicts'] = [];
@@ -5070,6 +5133,7 @@ export async function recoverIngressGapOnce(input: {
         isDeduped,
         isExecutedSlashCommand,
         dedupRetainedSince: claimTimes(larkAppId).retainedSince,
+        mayContinueWithoutMention,
       });
       // 历史接口的发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
       // 先给本群全部候选补齐，查询失败整群留到下一轮，不派发半群。
@@ -5123,6 +5187,7 @@ function startIngressGapTracker(input: {
   dispatch: (data: any) => void;
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
+  isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
 }): { connected(): void; disconnected(): void; close(): void } {
   const { larkAppId } = input;
   const read = readIngressGapCheckpoint(larkAppId);
@@ -5228,6 +5293,7 @@ function startIngressGapTracker(input: {
           listKnownP2pChats: input.listKnownP2pChats,
           doneChats,
           pacer,
+          isSessionOwner: input.isSessionOwner,
         });
         if (run !== controller) return;
         // 截断群已在 recoverIngressGapOnce 中保持未 done；这里失败关闭并保留断点，
@@ -5396,6 +5462,7 @@ function formatPrecheckReplyPayload(
   replyUuid?: string,
 ): { content: string; msgType: 'interactive' | 'text' } {
   try {
+    // 监听预检发生在会话建立之前，没有可归属的会话，保持无页脚。
     const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled');
     const parsed = JSON.parse(rawCardJson);
     if (Array.isArray(parsed?.body?.elements) && parsed.body.elements.length > 0) {
@@ -6345,6 +6412,20 @@ export function externalAuthorizationCommandExempt(text: string): boolean {
   // may enter a CLI under a different live phase. They are not blanket-exempt.
   if (!spec || spec.cliId || spec.claimWithoutSessionOnly) return false;
   return DAEMON_COMMANDS.has(invocation.cmd);
+}
+
+// Only classify captions we can read in full. Other rich nodes may contain the request.
+export function substitutePostCaption(raw: string): string | undefined {
+  try {
+    const body = resolvePostBody(JSON.parse(raw));
+    if (typeof body.title !== 'string' || !body.content.every(row => Array.isArray(row) && row.every(node =>
+      node?.tag === 'at' || node?.tag === 'img' || (node?.tag === 'text' && typeof node.text === 'string'),
+    ))) return undefined;
+    if (!body.content.some(row => row.some((node: { tag: string }) => node.tag === 'img'))) return undefined;
+    const caption = extractPostListenerText(body);
+    if (/[\p{L}\p{N}]/u.test(caption) && !caption.startsWith('/')) return caption;
+  } catch { /* Unreadable post: keep normal routing. */ }
+  return undefined;
 }
 
 export function extractMessageTextForRouting(message: any): string | null {
@@ -9974,13 +10055,15 @@ export function createLarkEventDispatcherRuntime(
       // Existing conversations can use short acknowledgements as instructions.
       // Only a standalone thank-you is safe to classify there without context.
       if (intentPlugin && isAllowed && sender?.sender_type === 'user') {
+        const intentText = inboundMessageType === 'text' ? substituteStripped
+          : inboundMessageType === 'post' ? substitutePostCaption(message.content) : undefined;
         if (explicitlyMentionedThisBot) auditSubstituteRoute('direct_mention');
         else if (!substituteTrigger || isControlCommand || summaryCommandTriggered || commandTrigger || messageListener || pairedForwardSeed) {
           auditSubstituteRoute('other_route');
-        } else if (inboundMessageType !== 'text') auditSubstituteRoute('non_text');
-        else if (message.root_id || message.parent_id || message.upper_message_id) auditSubstituteRoute('quoted_message');
+        } else if (intentText === undefined) auditSubstituteRoute('non_text');
         else {
-          const standaloneThanks = /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
+          const quoted = !!(message.root_id || message.parent_id || message.upper_message_id);
+          const standaloneThanks = inboundMessageType === 'text' && !quoted && /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
           const mayIgnore = () => standaloneThanks || (!ownsSession && !handlers.isSessionOwner?.(routing.anchor, larkAppId));
           if (!mayIgnore()) auditSubstituteRoute('existing_session');
           else {
@@ -10000,7 +10083,7 @@ export function createLarkEventDispatcherRuntime(
             };
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access before classification' };
             if (!currentSubstituteTrigger()) return substituteWasDisabled();
-            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, substituteStripped, primary?.context.signal);
+            const reason = await classifySubstituteIntent(larkAppId, intentPlugin, intentText, primary?.context.signal);
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access during classification' };
             const currentTrigger = currentSubstituteTrigger();
             if (!currentTrigger) return substituteWasDisabled();
@@ -11458,6 +11541,7 @@ export function createLarkEventDispatcherRuntime(
         },
         sessionsReady,
         listKnownP2pChats: handlers.listKnownP2pChats,
+        isSessionOwner: (anchor, appId) => handlers.isSessionOwner?.(anchor, appId) ?? false,
       });
     }
     const connectionBot = getBot(larkAppId) as BotState | undefined;

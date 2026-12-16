@@ -60,7 +60,7 @@ import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapte
 import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
-import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR } from '../src/adapters/cli/oh-my-pi.js';
+import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR, parseOmpModelsJson } from '../src/adapters/cli/oh-my-pi.js';
 import { assertEbsdPerBotEnv, createEbsdAdapter, ebsdBotmuxSessionDir } from '../src/adapters/cli/ebsd.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
@@ -115,7 +115,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -663,6 +663,9 @@ describe('claude-code buildArgs', () => {
       expect(doubao).not.toContain('--mention');
       expect(doubao).toContain('BOTMUX_NOTHING_TO_SEND');
       expect(doubao).toContain('botmux history');
+      expect(doubao).toContain('interaction.ask');
+      expect(buildBotmuxShellHints(locale, true, 'transcript', 'doubao').join('\n')).not.toContain('interaction.ask');
+      expect(buildBotmuxShellHints(locale, false, 'transcript', 'codex').join('\n')).not.toContain('interaction.ask');
     }
   });
 
@@ -2962,6 +2965,77 @@ describe('pi buildArgs', () => {
   });
 });
 
+describe('oh-my-pi model catalog', () => {
+  it('accepts only launchable IDs from the native JSON catalog', () => {
+    expect(parseOmpModelsJson('not json')).toEqual([]);
+    expect(parseOmpModelsJson(JSON.stringify({ error: 'gateway unavailable' }))).toEqual([]);
+    expect(parseOmpModelsJson(JSON.stringify({ models: [
+      ' openai/gpt-6.1-sol ',
+      { id: 'anthropic/claude-opus-5', name: 'Claude Opus 5' },
+      { model: 'bytedance/seed-code' },
+      { slug: 'google/gemini-3.1-pro', label: 'Gemini' },
+      { name: 'not-a-launch-value' },
+      'openai/gpt-6.1-sol',
+      '',
+    ] }))).toEqual([
+      'openai/gpt-6.1-sol',
+      'anthropic/claude-opus-5',
+      'bytedance/seed-code',
+      'google/gemini-3.1-pro',
+    ]);
+  });
+
+  it('prefers the qualified selector so equal bare ids stay unambiguous', () => {
+    // Current OMP records carry both a bare id and provider/id selector.
+    expect(parseOmpModelsJson(JSON.stringify({ models: [
+      { id: 'gemini-3-flash', selector: 'astergate/gemini-3-flash', name: 'Astergate Gemini' },
+      { id: 'gemini-3-flash', selector: 'google/gemini-3-flash', name: 'Google Gemini' },
+      // A blank selector must fall through to id instead of emitting an empty value.
+      { id: 'bare-only', selector: '   ' },
+      // A non-string selector is ignored, not used.
+      { id: 'id-fallback', selector: 42 },
+    ] }))).toEqual([
+      'astergate/gemini-3-flash',
+      'google/gemini-3-flash',
+      'bare-only',
+      'id-fallback',
+    ]);
+  });
+
+  it('detectModels wires `omp models --json` through the native parser', async () => {
+    // The file globally mocks child_process, so assert the wiring at the exec
+    // boundary: exact argv, the OMP parser output, and a cold-start-safe timeout.
+    const { execFile } = await import('node:child_process');
+    const mockedExec = vi.mocked(execFile);
+    const calls: unknown[][] = [];
+    mockedExec.mockImplementationOnce(((...args: unknown[]) => {
+      calls.push(args);
+      const cb = args[args.length - 1] as (err: null, value: { stdout: string }) => void;
+      cb(null, { stdout: JSON.stringify({ models: [
+        { id: 'bare', selector: 'prov/bare' },
+        { id: 'other' },
+      ] }) });
+    }) as never);
+    const models = await createOhMyPiAdapter('/usr/bin/omp').detectModels({ env: { PATH: '/usr/bin' } });
+    expect(models).toEqual(['prov/bare', 'other']);
+    const [bin, argv, opts] = calls[0] as [string, string[], { timeout?: number; env?: NodeJS.ProcessEnv }];
+    expect(bin).toBe('/usr/bin/omp');
+    expect(argv).toEqual(['models', '--json']);
+    expect(typeof opts.timeout).toBe('number');
+    expect(opts.timeout!).toBeGreaterThan(8000);
+    expect(opts.env).toEqual({ PATH: '/usr/bin' });
+  });
+
+  it('detectModels fail-softs to null when the catalog command errors', async () => {
+    const { execFile } = await import('node:child_process');
+    const mockedExec = vi.mocked(execFile);
+    mockedExec.mockImplementationOnce(((_bin: unknown, _args: unknown, _opts: unknown, cb: (err: Error) => void) => {
+      cb(new Error('boom'));
+    }) as never);
+    await expect(createOhMyPiAdapter('/usr/bin/omp').detectModels()).resolves.toBeNull();
+  });
+});
+
 describe('oh-my-pi buildArgs', () => {
   const adapter = createOhMyPiAdapter('/usr/bin/omp');
   let home: string;
@@ -3613,8 +3687,10 @@ describe('antigravity buildArgs', () => {
     expect(args).not.toContain('--session-id');
   });
 
-  it('sets Send Immediately and statusLine for agy >= 1.5.8, and disables the survey for >= 1.5.16', () => {
-    for (const cliVersion of ['1.5.8', '1.5.12', '1.5.15']) {
+  it('sets Send Immediately and statusLine for agy >= 1.5.8, and disables the survey for >= 1.5.12', () => {
+    // agy 1.5.12 ships the feedback survey (it swallowed a paste live) and
+    // accepts showFeedbackSurvey; earlier builds reject unknown setting keys.
+    for (const cliVersion of ['1.5.8', '1.5.11']) {
       expect(supportsAntigravityFeedbackSurveySetting(cliVersion)).toBe(false);
       const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
       const idx = args.indexOf('--settings');
@@ -3629,7 +3705,7 @@ describe('antigravity buildArgs', () => {
         },
       });
     }
-    for (const cliVersion of ['1.5.16', '1.5.17', '2.0.0', '1.5.16+build.1']) {
+    for (const cliVersion of ['1.5.12', '1.5.15', '1.5.16', '2.0.0', '1.5.16+build.1']) {
       expect(supportsAntigravityFeedbackSurveySetting(cliVersion)).toBe(true);
       const args = adapter.buildArgs({ sessionId: 'sess-7', resume: false, cliVersion });
       const idx = args.indexOf('--settings');
@@ -3645,7 +3721,7 @@ describe('antigravity buildArgs', () => {
         showFeedbackSurvey: false,
       });
     }
-    expect(supportsAntigravityFeedbackSurveySetting('1.5.16-beta.1')).toBe(false);
+    expect(supportsAntigravityFeedbackSurveySetting('1.5.12-beta.1')).toBe(false);
     // disableCliBypass keeps --settings (statusLine only, no bypass flag)
     const noBypass = adapter.buildArgs({ sessionId: 'sess-7', resume: false, disableCliBypass: true, cliVersion: '1.5.12' });
     expect(noBypass).not.toContain('--dangerously-skip-permissions');
@@ -5348,12 +5424,11 @@ describe('traex/coco sandbox authPaths', () => {
     else process.env.TRAE_HOME = previousTraeHome;
   });
 
-  it('traex keeps ~/.trae/cli real (RW SQLite state) and exposes migration markers READ-ONLY (not the whole ~/.trae)', () => {
+  it('traex keeps ~/.trae/cli real (RW SQLite state) and exposes its plugin cache + migration markers READ-ONLY (not the whole ~/.trae)', () => {
     // authPaths (readWrite) stays scoped to cli/ — widening to the whole ~/.trae
     // would give a chat-driven sandbox RW to sibling hooks/plugins/skills/config
-    // that other bots execute. The first-run "Legacy TRAE CLI data detected"
-    // migration prompt (which wedges goal-mode's human-less PTY) is instead
-    // silenced by exposing the done-markers READ-ONLY via sandboxReadonlyPaths.
+    // that other bots execute. Traex 0.210+ reads the plugin cache at startup;
+    // it and the first-run migration done-markers use the READ-ONLY channel.
     const adapter = createTraexAdapter('/bin/traex');
     expect(adapter.authPaths).toEqual([home('cli')]);
     expect(adapter.mcpGateway).toEqual({
@@ -5362,6 +5437,7 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
+      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
@@ -5377,10 +5453,10 @@ describe('traex/coco sandbox authPaths', () => {
     expect(acp.mcpGateway).toEqual(terminal.mcpGateway);
   });
 
-  it('coco keeps ~/.trae/cli + ~/.cache/coco real (RW) and exposes the same migration markers READ-ONLY', () => {
-    // Coco runs the same traecli binary as traex → same migration prompt; markers
-    // exposed read-only, authPaths NOT widened past cli/ (+ the coco cache the
-    // transcript bridge reads).
+  it('coco keeps ~/.trae/cli + ~/.cache/coco real (RW) and exposes the same plugin cache + migration markers READ-ONLY', () => {
+    // Coco runs the same traecli binary as traex → same plugin-cache startup
+    // read and migration prompt. Its authPaths stay scoped to cli/ plus the
+    // ~/.cache/coco transcript bridge surface.
     const adapter = createCocoAdapter('/bin/coco');
     expect(adapter.authPaths).toEqual([home('cli'), '~/.cache/coco']);
     expect(adapter.mcpGateway).toEqual({
@@ -5389,6 +5465,7 @@ describe('traex/coco sandbox authPaths', () => {
     });
     expect(adapter.sandboxReadonlyPaths?.()).toEqual([
       home('traecli.toml'),
+      home('plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
     ]);
@@ -5401,16 +5478,49 @@ describe('traex/coco sandbox authPaths', () => {
     const custom = '/srv/bot-a/trae';
     const adapter = create();
     // Read-only binds come from the child's env (the worker passes the per-bot
-    // env); the worker's own process.env still has no TRAE_HOME here.
+    // env); the worker's own process.env still has no TRAE_HOME here. Only the
+    // custom plugin cache is exposed; the default root is not widened with it.
     expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: custom })).toEqual([
       join(custom, 'traecli.toml'),
+      join(custom, 'plugins'),
       home('.coco-rollouts-migrated'),
       home('.coco-migrated'),
       join(custom, '.coco-rollouts-migrated'),
       join(custom, '.coco-migrated'),
     ]);
+    // The plugin cache never becomes a writable authPath or writable file.
+    expect(adapter.sandboxWritableFiles?.({ TRAE_HOME: custom })).toEqual([join(custom, 'installation_id')]);
     // The RW state dir follows the TRAE_HOME the worker pins for the spawn.
     process.env.TRAE_HOME = custom;
     expect(adapter.authPaths).toEqual(expectedAuth(custom));
+  });
+
+  it.each([
+    ['traex', () => createTraexAdapter('/bin/traex')],
+    ['coco', () => createCocoAdapter('/bin/coco')],
+  ])('%s refuses plugin-cache symlinks before realpath can widen the read-only grant', (_id, create) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'trae-plugin-link-')));
+    const traeHome = join(root, 'trae');
+    const plugins = join(traeHome, 'plugins');
+    const external = join(root, 'private');
+    mkdirSync(join(traeHome, 'hooks'), { recursive: true });
+    mkdirSync(join(traeHome, 'skills'), { recursive: true });
+    mkdirSync(external);
+    const adapter = create();
+    try {
+      for (const target of ['.', 'hooks', 'skills', external, 'missing-target']) {
+        symlinkSync(target, plugins, 'dir');
+        expect(
+          () => adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome }),
+          `target=${target}`,
+        ).toThrow(/expected a real directory/);
+        rmSync(plugins);
+      }
+      // A real directory remains the supported cold-start layout.
+      mkdirSync(plugins);
+      expect(adapter.sandboxReadonlyPaths?.({ TRAE_HOME: traeHome })).toContain(plugins);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
