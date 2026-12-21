@@ -28,9 +28,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { __setPlatformCredentialDepsForTest } from '../src/core/platform-credential-source.js';
 import { __resetPlatformAuthorizationRequestForTest } from '../src/core/platform-authorization-request.js';
 import { __resetPlatformScopeFallbackForTest } from '../src/core/lark-scope-fallback.js';
-import { hostedTurnProvenance } from '../src/core/hosted-turn-provenance.js';
-import { issueHostedTurnProofForTest } from './helpers/hosted-turn-proof.js';
 import { __resetProviderAuthForTest } from '../src/core/provider-auth-request.js';
+import { platformAuthorizationContinuation } from '../src/core/platform-authorization-continuation.js';
 import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import * as credentialRequestClient from '../src/platform/credential-request-client.js';
 import { t } from '../src/i18n/index.js';
@@ -58,6 +57,7 @@ function markHeadless() {
   session.session.headless = { id: headlessId, source: 'cli' };
 }
 beforeEach(async () => {
+  platformAuthorizationContinuation.resetForTest();
   dir = mkdtempSync(join(tmpdir(), 'ipc-lark-tool-')); previousDataDir = config.session.dataDir; config.session.dataDir = dir;
   binding = prepareLarkToolEnv({ env: { PATH: '/usr/bin:/bin' }, dataDir: dir, sessionId: 'tool-session', appId: 'cli_bound' });
   session = {
@@ -80,6 +80,7 @@ beforeEach(async () => {
   ipc = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 });
 afterEach(async () => {
+  platformAuthorizationContinuation.close();
   clearLarkToolDelegations(dir, 'tool-session');
   await ipc?.close(); ipc = undefined; config.session.dataDir = previousDataDir;
   __testOnly_resetUserAuthorizationCards();
@@ -1213,20 +1214,6 @@ describe('platform-issued user credentials in a bound session', () => {
   });
 
   it('sends independent hosted authorization requests for the principal and a steered speaker', async () => {
-    const now = Math.floor(Date.now() / 1000);
-    const proofs = new Map<string, { token: string; grantId: string; eventId: string }>();
-    for (const [turnId, grantId, eventId, jti] of [
-      ['om_turn', 'grant-principal-a', 'evt-principal-a', 'AAAAAAAAAAAAAAAAAAAAAA'],
-      ['om_steer_b', 'grant-steered-b', 'evt-steered-b', 'AAAAAAAAAAAAAAAAAAAAAA'],
-    ] as const) {
-      proofs.set(turnId, {
-        token: issueHostedTurnProofForTest({
-          iat: now - 1, exp: now + 3600, appId: 'cli_bound',
-          messageId: turnId, eventId, turnGrantId: grantId, jti,
-        }),
-        grantId, eventId,
-      });
-    }
     const base = platformBot('platform');
     const config = {
       ...base,
@@ -1247,46 +1234,29 @@ describe('platform-issued user credentials in a bound session', () => {
       om_steer_b: { target: { mode: 'thread', rootMessageId: 'om_root' }, sourceMessageId: 'om_steer_b' },
     };
     vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_notice');
-    try {
-      for (const turnId of ['om_turn', 'om_steer_b'] as const) {
-        const proof = proofs.get(turnId)!;
-        const sourceRef = hostedTurnProvenance.capture({
-          appId: 'cli_bound', eventId: proof.eventId, eventType: 'im.message.receive_v1', messageId: turnId,
-          generation: 42, incarnation: 7, turnProof: proof.token, turnGrantId: proof.grantId,
-        });
-        hostedTurnProvenance.bind(sourceRef, {
-          appId: 'cli_bound', sessionId: 'tool-session', turnId, dispatchAttempt: 1, workerGeneration: 1,
-        });
-      }
-      const post = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
-        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
-        body: JSON.stringify({ provider: 'lark-cli', ...(as ? { as } : {}) }),
+    const post = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ provider: 'lark-cli', ...(as ? { as } : {}) }),
+    });
+    expect((await post()).status).toBe(200);
+    expect((await post('ou_other')).status).toBe(200);
+    const scoped = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ scopes: ['im:chat:read'], as: 'ou_other' }),
+    });
+    expect(scoped.status).toBe(409);
+    expect(platformRequest).toHaveBeenCalledTimes(3);
+    for (const [index, turnId] of [[0, 'om_turn'], [1, 'om_steer_b']] as const) {
+      expect(platformRequest.mock.calls[index][0]).toMatchObject({
+        appId: 'cli_bound', sessionId: 'tool-session', turnId,
+        platformUrl: PLATFORM.platformUrl,
+        replyAnchor: { replyToMessageId: turnId, rootMessageId: 'om_root', replyInThread: true },
       });
-      expect((await post()).status).toBe(200);
-      expect((await post('ou_other')).status).toBe(200);
-      const scoped = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
-        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
-        body: JSON.stringify({ scopes: ['im:chat:read'], as: 'ou_other' }),
-      });
-      expect(scoped.status).toBe(409);
-      expect(platformRequest).toHaveBeenCalledTimes(3);
-      for (const [index, turnId] of [[0, 'om_turn'], [1, 'om_steer_b']] as const) {
-        const proof = proofs.get(turnId)!;
-        expect(platformRequest.mock.calls[index][0]).toMatchObject({
-          appId: 'cli_bound', sessionId: 'tool-session', turnId,
-          platformUrl: PLATFORM.platformUrl,
-          hostedTurn: { turnProof: proof.token, turnGrantId: proof.grantId },
-          replyAnchor: { replyToMessageId: turnId, rootMessageId: 'om_root', replyInThread: true },
-        });
-      }
-      expect(platformRequest.mock.calls[2][0]).toMatchObject({
-        sessionId: 'tool-session', turnId: 'om_steer_b', scopes: ['im:chat:read'],
-        hostedTurn: { turnProof: proofs.get('om_steer_b')!.token, turnGrantId: 'grant-steered-b' },
-        replyAnchor: { replyToMessageId: 'om_steer_b', rootMessageId: 'om_root', replyInThread: true },
-      });
-    } finally {
-      hostedTurnProvenance.clearSession('tool-session');
     }
+    expect(platformRequest.mock.calls[2][0]).toMatchObject({
+      sessionId: 'tool-session', turnId: 'om_steer_b', scopes: ['im:chat:read'],
+      replyAnchor: { replyToMessageId: 'om_steer_b', rootMessageId: 'om_root', replyInThread: true },
+    });
   });
 
   it('keeps the bot-app grant for a person who has one, without asking the platform', async () => {
@@ -1360,10 +1330,11 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ appId: 'cli_bound', credential: 'still-local-lark-token' });
   });
-  it('a refused --as user asks the platform for a card: no link reaches the agent, a DM or the group', async () => {
+  it('a refused --as user sends a requester-only in-place card without exposing its URL to the agent or group', async () => {
     session.chatType = 'group';
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
     const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
     __setPlatformCredentialDepsForTest({
       readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
@@ -1377,11 +1348,54 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(body.error).toContain('[reason=platform_not_authorized]');
     expect(platformRequest).toHaveBeenCalledTimes(1);
     expect(platformRequest.mock.calls[0][0]).toEqual({
-      unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn',
+      unionId: 'on_sender', appId: 'cli_bound', tools: ['lark-cli'], sessionId: 'tool-session', turnId: 'om_turn', skipDm: true,
       replyAnchor: { replyToMessageId: 'om_turn' },
     });
     expect(dm).not.toHaveBeenCalled();
+    expect(ephemeral).toHaveBeenCalledOnce();
+    expect(ephemeral.mock.calls[0]![3]).toContain('https://platform.example.test/credentials?request=cr_1');
     expect(reply.mock.calls.map(c => String(c[2])).join('')).not.toContain('https://');
+  });
+  it.each([
+    { route: 'lark-tool-identity', body: { mode: 'user' }, as: undefined, autoContinue: true, status: 403 },
+    { route: 'lark-tool-identity', body: { mode: 'user' }, as: 'ou_other', autoContinue: false, status: 403 },
+    { route: 'auth-request', body: { scopes: ['search:docs:read'] }, as: undefined, autoContinue: true, status: 409 },
+    { route: 'auth-request', body: { scopes: ['search:docs:read'] }, as: 'ou_other', autoContinue: false, status: 409 },
+  ])('$route with AS=$as arms auto-continuation=$autoContinue', async ({ route, body: input, as, autoContinue, status }) => {
+    session.chatType = 'group';
+    session.managedTurnOrigin.speakers = [
+      { openId: 'ou_sender', turnId: 'om_turn' },
+      { openId: 'ou_other', turnId: 'om_steer_b' },
+    ];
+    const config = platformBot();
+    (config.triggerUserAuth as any).allowSpeakerSwitch = true;
+    vi.mocked(bots.getBot).mockReturnValue({ config } as any);
+    vi.mocked(identities.resolveVerifiedUserIdentity).mockImplementation(async (_app, openId) => ({ openId, type: 'user' }) as any);
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM,
+      resolveUnionId: async (_app, openId) => openId === 'ou_other' ? 'on_other' : 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found', authorizeUrl: 'https://platform.example.test/credentials' }) as any,
+    });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
+
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${route}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ ...input, ...(as ? { as } : {}) }),
+    });
+    expect(response.status).toBe(status);
+    const result = await response.json() as { error?: string; message?: string };
+    const selected = as ?? 'ou_sender';
+    expect(register).toHaveBeenCalledOnce();
+    expect(register.mock.calls[0][0].openId).toBe(selected);
+    expect(register.mock.calls[0][0].autoContinue).toBe(autoContinue);
+    expect(ephemeral).toHaveBeenCalledOnce();
+    expect(ephemeral.mock.calls[0].slice(0, 3)).toEqual(['cli_bound', 'oc_chat', selected]);
+    const expectedMessage = t(autoContinue ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual');
+    expect(result.message ?? result.error).toContain(expectedMessage);
+    expect(ephemeral.mock.calls[0][3]).toContain(t(autoContinue
+      ? 'card.platform_authorization.hint' : 'card.platform_authorization.manual_hint'));
   });
   it('releases a pre-write cancelled legacy-platform delivery so a current retry can send it', async () => {
     __resetProviderAuthForTest();
@@ -1455,6 +1469,7 @@ describe('platform-issued user credentials in a bound session', () => {
     session.chatType = 'group';
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_ephemeral');
     vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_reply');
     const deviceFlow = vi.spyOn(tokens, 'requestUserAuthorization');
     const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/auth-request`, {
@@ -1466,8 +1481,9 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(body).toMatchObject({ ok: false, error: 'platform_authorization_required' });
     expect(JSON.stringify(body)).not.toContain('https://');
     expect(platformRequest).toHaveBeenCalledTimes(1);
-    expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli'], scopes: ['search:docs:read'] });
+    expect(platformRequest.mock.calls[0][0]).toMatchObject({ tools: ['lark-cli'], scopes: ['search:docs:read'], skipDm: true });
     expect(dm).not.toHaveBeenCalled();
+    expect(ephemeral).toHaveBeenCalledOnce();
     expect(deviceFlow).not.toHaveBeenCalled();
   });
   it('auto scope refusal completes local Bot OAuth and the retry uses that token without another platform request', async () => {
@@ -1538,11 +1554,12 @@ describe('platform-issued user credentials in a bound session', () => {
       scopes: [required], expiresIn: 600, poll: vi.fn(),
     });
     session.session.rootMessageId = 'om_root';
+    vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_private');
     const response = await scopedAuthRequest([required]);
     expect(response.status).toBe(200);
     expect(platformRequest.mock.calls.map(call => call[0])).toMatchObject([
-      { tools: ['lark-cli', 'bytedcli'], scopes: [required] },
-      { tools: ['bytedcli'] },
+      { tools: ['lark-cli', 'bytedcli'], scopes: [required], skipDm: true },
+      { tools: ['bytedcli'], skipDm: true },
     ]);
     expect(platformRequest.mock.calls[1][0].scopes).toBeUndefined();
     expect((await response.json() as any).message).toContain(required);

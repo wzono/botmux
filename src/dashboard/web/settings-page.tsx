@@ -18,12 +18,21 @@ import {
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
+import { acceptDashboardSettingsRead, acceptDashboardSettingsSnapshot, beginDashboardSettingsRead } from './settings-snapshot.js';
 import { SessionEnvEditor, type SessionEnvScope } from './session-env-editor.js';
 import { ApiTokensSection } from './api-tokens-section.js';
 import { ScheduleBotGrantsEditor, type ScheduleBotGrantBotOption } from './schedule-bot-grants-editor.js';
 import type { ScheduleBotGrant } from '../../global-config.js';
 import type { OAuthRedirectBaseSource } from '../../utils/oauth-redirect.js';
+import { platformMachineBaseUrlForBinding } from '../../platform/machine-url.js';
+import { FeishuLoginModal } from './feishu-login-modal.js';
+import { callRepairRedirects } from './open-platform-redirect-repair-ui.js';
 import { SETTINGS_SECTIONS, type SettingsSection } from './settings-sections.js';
+import {
+  PersonalSubstituteSettingsEditor,
+  parsePersonalSubstituteSettings,
+  type PersonalSubstituteSettingsValue,
+} from './personal-substitute-settings.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { readPromptCacheConfig, resolvePromptCachePolicy, type PromptCacheConfig } from '../../services/prompt-cache-policy.js';
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
@@ -48,9 +57,45 @@ import {
 } from '../session-cleanup.js';
 
 const GLOBAL_SESSION_ENV_SCOPE: SessionEnvScope = { kind: 'global' };
+// The server owns a 60s single-flight deadline. A browser timeout must not turn
+// a queued latest-address repair into one immediate 409 followed by silence.
+const REDIRECT_REPAIR_IN_FLIGHT_RETRY_DELAY_MS = 2_000;
+const REDIRECT_REPAIR_IN_FLIGHT_MAX_RETRIES = 40;
 
 interface MaintenanceTaskCfg { enabled?: boolean; time?: string }
 interface MaintenanceCfg { autoUpdate?: MaintenanceTaskCfg; autoRestart?: MaintenanceTaskCfg; notifyOnNewVersion?: boolean; builtinCodexUpdateSource?: 'internal' | 'none' }
+
+export interface SettingsPlatformOption {
+  platformUrl: string;
+  machineId: string;
+  running: boolean;
+  primary: boolean;
+  machineBaseUrl: string;
+}
+
+/** Safe projection returned at the authenticated GET /api/settings top level.
+ * Older daemons omit it; malformed entries simply do not become selectable. */
+export function parseSettingsPlatforms(raw: unknown): SettingsPlatformOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const platforms: SettingsPlatformOption[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue;
+    const item = value as Record<string, unknown>;
+    if (typeof item.platformUrl !== 'string' || typeof item.machineId !== 'string') continue;
+    const machineBaseUrl = platformMachineBaseUrlForBinding({ platformUrl: item.platformUrl, machineId: item.machineId });
+    if (!machineBaseUrl || seen.has(machineBaseUrl)) continue;
+    seen.add(machineBaseUrl);
+    platforms.push({
+      platformUrl: item.platformUrl,
+      machineId: item.machineId,
+      running: item.running === true,
+      primary: item.primary === true,
+      machineBaseUrl,
+    });
+  }
+  return platforms;
+}
 
 interface DashboardSettings {
   groupNamePrefix: string;
@@ -73,13 +118,6 @@ interface DashboardSettings {
   localCliOpenMode: 'attach' | 'resume';
   sessionTitleMode: SessionTitleMode;
   chatBotDiscovery: boolean;
-  herdrTraexPlugin: {
-    enabled: boolean;
-    source: string;
-    ref: string;
-    recommendedSource: string;
-    recommendedRef: string;
-  };
   codexRpcInput: boolean;
   autoUpgradeCodexSessions: boolean;
   terminalEffortWriteback: boolean;
@@ -126,6 +164,7 @@ interface DashboardSettings {
     }>;
     targetDaemonOnline: boolean;
   };
+  personalSubstitute: PersonalSubstituteSettingsValue;
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
   /** scheduleDelegation switches / botGrants. */
@@ -141,6 +180,7 @@ interface DashboardSettings {
     enabled: boolean;
     larkCliVersion?: string | null;
     larkCliMeetsRequirement?: boolean;
+    larkCliProbePending?: boolean;
     larkCliMinVersion?: string;
   };
   repoPickerMode: 'all' | 'repos';
@@ -242,25 +282,6 @@ function parseAutostartState(value: unknown): AutostartState | null {
     : null;
 }
 
-/** Map a `herdrTraexInstall` result (returned by PUT /api/settings when the
- *  write triggered a live TraeX plugin install) to a settings status message. */
-function traexInstallMessage(install: any, tr: (k: string) => string): StatusMessage {
-  if (!install || typeof install !== 'object') return null;
-  if (install.failed) {
-    const step = install.failed.step === 'install'
-      ? tr('settings.herdrTraexInstallStepInstall')
-      : tr('settings.herdrTraexInstallStepAction');
-    return { text: `${tr('settings.herdrTraexInstallFailed')}（${step}）: ${install.failed.reason ?? ''}`, cls: 'hint-warn-inline' };
-  }
-  if (install.skippedReason === 'plugin_unsupported') {
-    const version = typeof install.herdrVersion === 'string' && install.herdrVersion ? ` (${install.herdrVersion})` : '';
-    return { text: `${tr('settings.herdrTraexUnsupported')}${version}`, cls: 'hint-warn-inline' };
-  }
-  if (install.installed || install.actionInvoked) return { text: tr('settings.herdrTraexInstalled'), cls: 'hint-ok' };
-  if (install.alreadyInstalled) return { text: tr('settings.herdrTraexAlreadyInstalled'), cls: 'hint-ok' };
-  return null;
-}
-
 export function parseSettings(s: any): DashboardSettings {
   return {
     groupNamePrefix: typeof s?.groupNamePrefix === 'string' ? s.groupNamePrefix : '',
@@ -298,13 +319,6 @@ export function parseSettings(s: any): DashboardSettings {
     localCliOpenMode: s?.localCliOpenMode === 'resume' ? 'resume' : 'attach',
     sessionTitleMode: isSessionTitleMode(s?.sessionTitleMode) ? s.sessionTitleMode : DEFAULT_SESSION_TITLE_MODE,
     chatBotDiscovery: s?.chatBotDiscovery !== false,
-    herdrTraexPlugin: {
-      enabled: s?.herdrTraexPlugin?.enabled === true,
-      source: typeof s?.herdrTraexPlugin?.source === 'string' ? s.herdrTraexPlugin.source : '',
-      ref: typeof s?.herdrTraexPlugin?.ref === 'string' ? s.herdrTraexPlugin.ref : '',
-      recommendedSource: typeof s?.herdrTraexPlugin?.recommendedSource === 'string' ? s.herdrTraexPlugin.recommendedSource : '',
-      recommendedRef: typeof s?.herdrTraexPlugin?.recommendedRef === 'string' ? s.herdrTraexPlugin.recommendedRef : '',
-    },
     codexRpcInput: s?.codexRpcInput === true,
     autoUpgradeCodexSessions: s?.autoUpgradeCodexSessions === true,
     terminalEffortWriteback: s?.terminalEffortWriteback === true,
@@ -352,6 +366,7 @@ export function parseSettings(s: any): DashboardSettings {
       botOptions: Array.isArray(s?.hostOverloadAlert?.botOptions) ? s.hostOverloadAlert.botOptions : [],
       targetDaemonOnline: s?.hostOverloadAlert?.targetDaemonOnline === true,
     },
+    personalSubstitute: parsePersonalSubstituteSettings(s?.personalSubstitute),
     noVisibleOutputHint: s?.noVisibleOutputHint === true,
     crossPrincipalInterruption: s?.crossPrincipalInterruption === true,
     scheduleBotGrants: {
@@ -368,6 +383,7 @@ export function parseSettings(s: any): DashboardSettings {
       enabled: s?.vcMeetingAgent?.enabled !== false,
       larkCliVersion: s?.vcMeetingAgent?.larkCliVersion === undefined ? undefined : (s.vcMeetingAgent.larkCliVersion ?? null),
       larkCliMeetsRequirement: s?.vcMeetingAgent?.larkCliMeetsRequirement === true,
+      larkCliProbePending: s?.vcMeetingAgent?.larkCliProbePending === true,
       larkCliMinVersion: typeof s?.vcMeetingAgent?.larkCliMinVersion === 'string' ? s.vcMeetingAgent.larkCliMinVersion : undefined,
     },
     repoPickerMode: s?.repoPickerMode === 'repos' ? 'repos' : 'all',
@@ -448,9 +464,19 @@ export function SettingsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [canWrite, setCanWrite] = useState(true);
   const [bound, setBound] = useState(false);
+  const [platforms, setPlatforms] = useState<SettingsPlatformOption[]>([]);
+  const [redirectRepairBusy, setRedirectRepairBusy] = useState(false);
+  const [redirectRepairMsg, setRedirectRepairMsg] = useState<StatusMessage>(null);
+  const [redirectRepairLoginOpen, setRedirectRepairLoginOpen] = useState(false);
+  const redirectRepairInFlightRef = useRef(false);
+  const redirectRepairQueuedRef = useRef(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [settingsMsg, setSettingsMsg] = useState<StatusMessage>(null);
   const [feishuLoginQr, setFeishuLoginQr] = useState<string | null>(null);
+  const larkProbeStartedAtRef = useRef<number | undefined>(undefined);
+  const larkProbeWasPendingRef = useRef(false);
+  const larkProbeTrailingDueRef = useRef(false);
+  const [settingsPollRetry, setSettingsPollRetry] = useState(0);
 
   const versionSnapshot = useSyncExternalStore(dashboardVersionStatus.subscribe, dashboardVersionStatus.getSnapshot);
   const upStatus = versionSnapshot.status as UpdateStatus | null;
@@ -521,28 +547,120 @@ export function SettingsPage() {
     }
   }, []);
 
-  const loadSettings = useCallback(async () => {
-    const revision = store.sessionTitleModeRevision;
+  const runRedirectRepair = useCallback(async (): Promise<void> => {
+    if (redirectRepairInFlightRef.current) {
+      // If the user saves another address during a slow batch, run once more with
+      // the newest server-side config instead of silently losing that trigger.
+      redirectRepairQueuedRef.current = true;
+      return;
+    }
+    redirectRepairInFlightRef.current = true;
+    setRedirectRepairBusy(true);
+    let inFlightRetries = 0;
     try {
-      const r = await fetch('/api/settings');
-      const body = await r.json().catch(() => ({}));
-      if (!mountedRef.current) return;
-      if (!r.ok) {
-        setSettings(null);
-        setLoadError(body?.error ?? `HTTP ${r.status}`);
+      let repeat = true;
+      while (repeat && mountedRef.current) {
+        redirectRepairQueuedRef.current = false;
+        setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairRunning') });
+        const outcome = await callRepairRedirects();
+        if (!mountedRef.current) return;
+        if (outcome.kind === 'login_required') {
+          redirectRepairQueuedRef.current = false;
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNeedLogin'), cls: 'hint-warn-inline' });
+          setRedirectRepairLoginOpen(true);
+          repeat = false;
+          continue;
+        }
+        if (outcome.kind === 'error' && outcome.code === 'repair_in_flight'
+          && inFlightRetries < REDIRECT_REPAIR_IN_FLIGHT_MAX_RETRIES) {
+          inFlightRetries += 1;
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairWaiting') });
+          await new Promise<void>(resolve => window.setTimeout(resolve, REDIRECT_REPAIR_IN_FLIGHT_RETRY_DELAY_MS));
+          // Keep the current intent alive even when this was the request queued
+          // by a newer save. The next attempt reads the latest persisted config.
+          repeat = mountedRef.current;
+          continue;
+        }
+        inFlightRetries = 0;
+        if (outcome.kind === 'error') {
+          setRedirectRepairMsg({
+            text: tr('settings.oauthRedirectRepairFailed', { reason: outcome.message }),
+            cls: 'hint-warn-inline',
+          });
+        } else if (outcome.items.length === 0) {
+          // 服务端成功但没有任何可修复目标（bots.json 可读但无符合条件的飞书 Bot）。
+          // 这不是「已补齐」：一个 Bot 都没检查，用中性提示而不是绿色成功。
+          setRedirectRepairMsg({ text: tr('settings.oauthRedirectRepairNoTargets'), cls: 'hint-muted' });
+        } else {
+          const incomplete = outcome.items.filter(item => item.status !== 'fixed' && item.status !== 'unchanged').length;
+          setRedirectRepairMsg(incomplete > 0
+            ? { text: tr('settings.oauthRedirectRepairPartial', { count: incomplete }), cls: 'hint-warn-inline' }
+            : { text: tr('settings.oauthRedirectRepairSuccess'), cls: 'hint-ok' });
+        }
+        repeat = redirectRepairQueuedRef.current;
+      }
+    } finally {
+      redirectRepairInFlightRef.current = false;
+      if (mountedRef.current) setRedirectRepairBusy(false);
+    }
+  }, [tr]);
+
+  const closeRedirectRepairLogin = useCallback(() => setRedirectRepairLoginOpen(false), []);
+  const resumeRedirectRepairAfterLogin = useCallback(() => {
+    setRedirectRepairLoginOpen(false);
+    void runRedirectRepair();
+  }, [runRedirectRepair]);
+
+  const loadSettings = useCallback(async (background = false, trailing = false) => {
+    const revision = store.sessionTitleModeRevision;
+    const scheduleBackgroundRetry = () => {
+      if (trailing) larkProbeTrailingDueRef.current = true;
+      setSettingsPollRetry(value => value + 1);
+    };
+    // If a PUT or another read supersedes this one, retry once with a fresh
+    // generation rather than committing the older document to the page.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const generation = beginDashboardSettingsRead();
+      try {
+        const r = await fetch('/api/settings');
+        const body = await r.json().catch(() => ({}));
+        if (!mountedRef.current) return;
+        if (!r.ok) {
+          if (background) {
+            scheduleBackgroundRetry();
+          } else {
+            setSettings(null);
+            setLoadError(body?.error ?? `HTTP ${r.status}`);
+            setSettingsLoaded(true);
+          }
+          return;
+        }
+        if (!acceptDashboardSettingsRead(body.settings, generation)) continue;
+        setSettings(parseSettings(body.settings));
+        setPlatforms(parseSettingsPlatforms(body.platforms));
+        store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
+        setCanWrite(body.authed === true);
+        setBound(body.bound === true);
+        setLoadError(null);
         setSettingsLoaded(true);
         return;
+      } catch (e) {
+        if (!mountedRef.current) return;
+        if (background) {
+          // A network rejection must restore the trailing flag too, otherwise a
+          // failed final read stops the trailing lifecycle unlike an HTTP error.
+          scheduleBackgroundRetry();
+        } else {
+          setSettings(null);
+          setLoadError(e instanceof Error ? e.message : String(e));
+          setSettingsLoaded(true);
+        }
+        return;
       }
-      setSettings(parseSettings(body.settings));
-      store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
-      setCanWrite(body.authed === true);
-      setBound(body.bound === true);
-      setLoadError(null);
-      setSettingsLoaded(true);
-    } catch (e) {
-      if (!mountedRef.current) return;
-      setSettings(null);
-      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+    if (background) scheduleBackgroundRetry();
+    else {
+      setLoadError('settings_read_superseded');
       setSettingsLoaded(true);
     }
   }, []);
@@ -557,6 +675,32 @@ export function SettingsPage() {
       updatePollStopRef.current = null;
     };
   }, [clearTimers, loadSettings]);
+
+  // A cold settings response deliberately does not wait for lark-cli. Keep
+  // following pending state through the full delay + chained-probe budget, then
+  // back off without stopping. A final read after pending=false closes the race
+  // between the last snapshot and a just-completing background probe.
+  useEffect(() => {
+    if (settings?.vcMeetingAgent.larkCliProbePending === true) {
+      larkProbeWasPendingRef.current = true;
+      larkProbeTrailingDueRef.current = false;
+      larkProbeStartedAtRef.current ??= Date.now();
+      const elapsed = Date.now() - larkProbeStartedAtRef.current;
+      const timer = window.setTimeout(() => { void loadSettings(true); }, elapsed >= 11_000 ? 1_000 : 250);
+      return () => window.clearTimeout(timer);
+    }
+    larkProbeStartedAtRef.current = undefined;
+    if (larkProbeWasPendingRef.current) {
+      larkProbeWasPendingRef.current = false;
+      larkProbeTrailingDueRef.current = true;
+    }
+    if (!larkProbeTrailingDueRef.current) return;
+    const timer = window.setTimeout(() => {
+      larkProbeTrailingDueRef.current = false;
+      void loadSettings(true, true);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [settings, settingsPollRetry, loadSettings]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -623,6 +767,7 @@ export function SettingsPage() {
       }
       setFeishuLoginQr(null);
       const saved = parseSettings(body.settings);
+      acceptDashboardSettingsSnapshot(body.settings);
       if (key === 'sessionTitleMode') store.acceptTitleMode(body.settings?.sessionTitleMode, revision);
       setSettings(saved);
       ui.publicReadOnly = saved.publicReadOnly;
@@ -630,38 +775,50 @@ export function SettingsPage() {
       if (key === 'taskRouting') {
         dispatchTaskRoutingChanged(saved.taskRouting.enabled);
       }
-      // If this write triggered a live TraeX plugin install, surface its result
-      // instead of the generic "saved" toast.
-      const traexMsg = traexInstallMessage(body.herdrTraexInstall, tr);
-      setSettingsMsg(traexMsg ?? { text: tr('settings.saved'), cls: 'hint-ok' });
-      // 成功轻反馈 1.5s 后淡出；错误/安装结果不自动清
-      if (!traexMsg) {
-        setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
+      setSettingsMsg({ text: tr('settings.saved'), cls: 'hint-ok' });
+      // 成功轻反馈 1.5s 后淡出；错误不自动清
+      setTimer(() => { if (mountedRef.current) setSettingsMsg(null); }, 1500);
+      if (key === 'oauthRedirectBase' && saved.oauthRedirectBase.trim()) {
+        // The setting is already committed. Repair is a separate best-effort
+        // operation: QR/login/network outcomes never enter this save's catch path.
+        void runRedirectRepair();
       }
     } catch (e) {
       if (!mountedRef.current) return;
       // The PUT may have committed before a proxy/browser timeout dropped its
-      // response (TraeX installation can legitimately take minutes). Re-read
+      // response (some settings writes run best-effort local hooks). Re-read
       // the server before deciding whether to roll back the optimistic state.
       let reconciled = false;
+      let confirmationSuperseded = false;
       try {
         const currentRevision = store.sessionTitleModeRevision;
+        const confirmedGeneration = beginDashboardSettingsRead();
         const confirmedResponse = await fetch('/api/settings');
         const confirmedBody = await confirmedResponse.json().catch(() => ({}));
         if (mountedRef.current && confirmedResponse.ok && confirmedBody?.settings) {
-          const confirmed = parseSettings(confirmedBody.settings);
-          store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
-          setSettings(confirmed);
-          ui.publicReadOnly = confirmed.publicReadOnly;
-          store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
-          if (key === 'taskRouting') {
-            dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+          if (acceptDashboardSettingsRead(confirmedBody.settings, confirmedGeneration)) {
+            const confirmed = parseSettings(confirmedBody.settings);
+            setPlatforms(parseSettingsPlatforms(confirmedBody.platforms));
+            store.acceptTitleMode(confirmedBody.settings.sessionTitleMode, currentRevision);
+            setSettings(confirmed);
+            ui.publicReadOnly = confirmed.publicReadOnly;
+            store.setScheduleTimeZone(confirmed.effectiveScheduleTimeZone);
+            if (key === 'taskRouting') {
+              dispatchTaskRoutingChanged(confirmed.taskRouting.enabled);
+            }
+            reconciled = true;
+          } else {
+            confirmationSuperseded = true;
           }
-          reconciled = true;
         }
       } catch { /* still offline: fall back to the pre-save snapshot */ }
       if (!mountedRef.current) return;
-      if (!reconciled) setSettings(before);
+      if (!reconciled) {
+        // A newer read/write already owns the page. Never roll it back to the
+        // pre-PUT snapshot; converge through one fresh read instead.
+        if (confirmationSuperseded) void loadSettings(true);
+        else setSettings(before);
+      }
       const code = e instanceof Error ? e.message : String(e);
       // Known error codes have a sentence; anything else is shown as is.
       const known = tr(`settings.saveError.${code}`);
@@ -951,11 +1108,24 @@ export function SettingsPage() {
     />
   );
 
+  const completePersonalSubstituteMigration = useCallback((rawSettings: unknown) => {
+    const saved = parseSettings(rawSettings);
+    acceptDashboardSettingsSnapshot(rawSettings);
+    setSettings(saved);
+    setSettingsMsg(null);
+    ui.publicReadOnly = saved.publicReadOnly;
+    store.setScheduleTimeZone(saved.effectiveScheduleTimeZone);
+  }, []);
+
   const settingsBody = settings ? (
     <SettingsBody
       settings={savingKey === 'sessionTitleMode' ? settings : { ...settings, sessionTitleMode: sharedTitleMode }}
       canWrite={canWrite}
       bound={bound}
+      platforms={platforms}
+      redirectRepairBusy={redirectRepairBusy}
+      redirectRepairMessage={redirectRepairMsg}
+      onRepairRedirects={() => void runRedirectRepair()}
       savingKey={savingKey}
       message={settingsMsg}
       autostartBlock={autostartBlock}
@@ -963,6 +1133,7 @@ export function SettingsPage() {
       feishuLoginQr={feishuLoginQr}
       onCloseFeishuLoginQr={() => setFeishuLoginQr(null)}
       onFeishuLoginQr={setFeishuLoginQr}
+      onPersonalSubstituteMigrationComplete={completePersonalSubstituteMigration}
       onSave={saveSettings}
     />
   ) : loadError ? (
@@ -980,6 +1151,9 @@ export function SettingsPage() {
         </div>
       </div>
       {settingsBody}
+      {redirectRepairLoginOpen ? (
+        <FeishuLoginModal onClose={closeRedirectRepairLogin} onSuccess={resumeRedirectRepairAfterLogin} />
+      ) : null}
     </section>
   );
 }
@@ -1001,6 +1175,10 @@ export function SettingsBody(props: {
   settings: DashboardSettings;
   canWrite: boolean;
   bound: boolean;
+  platforms?: SettingsPlatformOption[];
+  redirectRepairBusy?: boolean;
+  redirectRepairMessage?: StatusMessage;
+  onRepairRedirects?(): void;
   savingKey: string | null;
   message: StatusMessage;
   autostartBlock: ReactNode;
@@ -1009,6 +1187,7 @@ export function SettingsBody(props: {
   onCloseFeishuLoginQr(): void;
   /** per-bot 前置配置失败且需要重新登录开放平台时，把二维码顶到本页已有的扫码面板。 */
   onFeishuLoginQr(qr: string | null): void;
+  onPersonalSubstituteMigrationComplete?(settings: unknown): void;
   onSave(key: string, payload: unknown, optimistic: (settings: DashboardSettings) => DashboardSettings): Promise<void>;
 }) {
   const tr = useT();
@@ -1020,13 +1199,6 @@ export function SettingsBody(props: {
 
   const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
-  };
-  const saveHerdrTraexPlugin = (patch: Partial<Pick<DashboardSettings['herdrTraexPlugin'], 'enabled' | 'source' | 'ref'>>) => {
-    return props.onSave(
-      'herdrTraexPlugin',
-      { herdrTraexPlugin: patch },
-      s => ({ ...s, herdrTraexPlugin: { ...s.herdrTraexPlugin, ...patch } }),
-    );
   };
   const saveCodexNotifier = (patch: Partial<Pick<DashboardSettings['codexNotifier'], 'enabled' | 'targetBotAppId' | 'notifyWhen'>>) => {
     return props.onSave(
@@ -1106,6 +1278,10 @@ export function SettingsBody(props: {
             value={settings.oauthRedirectBase}
             effectiveOAuthRedirectBase={settings.effectiveOAuthRedirectBase}
             oauthRedirectBaseSource={settings.oauthRedirectBaseSource}
+            platforms={props.platforms ?? []}
+            repairBusy={props.redirectRepairBusy ?? false}
+            repairMessage={props.redirectRepairMessage ?? null}
+            onRepair={props.onRepairRedirects}
             disabled={dis || savingKey === 'oauthRedirectBase'}
             onSave={value => props.onSave(
               'oauthRedirectBase',
@@ -1292,20 +1468,6 @@ export function SettingsBody(props: {
             disabled={dis || savingKey === 'chatBotDiscovery'}
             onChange={value => saveBoolean('chatBotDiscovery', value)}
           />
-          <ToggleRow
-            title={tr('settings.herdrTraexPlugin')}
-            help={tr('settings.herdrTraexPluginHelp')}
-            checked={settings.herdrTraexPlugin.enabled}
-            disabled={dis || savingKey === 'herdrTraexPlugin'}
-            onChange={value => saveHerdrTraexPlugin({ enabled: value })}
-          />
-          {settings.herdrTraexPlugin.enabled ? (
-            <TraexPluginEditor
-              value={settings.herdrTraexPlugin}
-              disabled={dis || savingKey === 'herdrTraexPlugin'}
-              onSave={patch => saveHerdrTraexPlugin(patch)}
-            />
-          ) : null}
           <ToggleRow
             title={tr('settings.codexRpcInput')}
             help={tr('settings.codexRpcInputHelp')}
@@ -1606,6 +1768,30 @@ export function SettingsBody(props: {
           />
         </SettingsBlock>
       </SettingsGroup>
+      <SettingsGroup className="settings-group-personal-substitute">
+        <SettingsBlock id="settings-personal-substitute" title={tr('settings.sectionPersonalSubstitute')}>
+          <PersonalSubstituteSettingsEditor
+            value={settings.personalSubstitute}
+            disabled={dis}
+            saving={savingKey === 'personalSubstitute'}
+            onSave={config => props.onSave(
+              'personalSubstitute',
+              { personalSubstitute: config },
+              current => ({
+                ...current,
+                personalSubstitute: parsePersonalSubstituteSettings({
+                  ...config,
+                  targetBotAppId: config.targetBotAppId ?? null,
+                  botOptions: current.personalSubstitute.botOptions,
+                  defaultOwnerTarget: current.personalSubstitute.defaultOwnerTarget,
+                  legacyOwnerBotAppIds: current.personalSubstitute.legacyOwnerBotAppIds,
+                }),
+              }),
+            )}
+            onMigrationComplete={props.onPersonalSubstituteMigrationComplete}
+          />
+        </SettingsBlock>
+      </SettingsGroup>
       <SettingsGroup className="settings-group-session-env">
         <SettingsBlock id="settings-session-env" title={tr('sessionEnv.sectionTitle')}>
           <SessionEnvEditor scope={GLOBAL_SESSION_ENV_SCOPE} />
@@ -1761,7 +1947,7 @@ export function SettingsBody(props: {
             )}
           />
         </SettingsBlock>
-        <div>{props.updateBlock}</div>
+        {props.updateBlock}
       </SettingsGroup>
       </SettingsModule>
       <div className="settings-status-row">
@@ -1776,6 +1962,9 @@ export function SettingsBody(props: {
 function focusSettingsTarget(sectionId: string, fieldTitle: string | null): void {
   const section = document.getElementById(sectionId);
   if (!section) return;
+  // 显式深链/命令面板已给出目标 intent：多列瀑布下几何判定无法唯一确定高亮列，
+  // 必须让导航锁定该区块，避免同屏其他列在长收敛后抢走高亮。
+  window.dispatchEvent(new CustomEvent(SETTINGS_NAV_INTENT_EVENT, { detail: sectionId }));
   let target: HTMLElement = section;
   if (fieldTitle) {
     const title = [...section.querySelectorAll<HTMLElement>('.ui-field-title-text')]
@@ -1790,17 +1979,226 @@ function focusSettingsTarget(sectionId: string, fieldTitle: string | null): void
   window.setTimeout(() => target.classList.remove('palette-target-flash'), 2_400);
 }
 
+/**
+ * 滚动联动高亮的纯判定：返回顶部坐标已经越过判定线 anchorY 的区块中 top 最大的
+ * 一个；滚到容器底部时强制高亮最后一个区块（末区块可能比判定线矮、永远越不过线）。
+ * 不依赖 entries 顺序——设置页「通用设置」卡片是 CSS multi-column 瀑布
+ * （columns: 300px 3），DOM 按列排布，后一列区块的 top 会跌回与第一列同高，
+ * top 序列不单调，不能按顺序遇到第一个 top>anchorY 就停止。几何采集在 SettingsNav。
+ */
+export function pickActiveSettingsSection(
+  entries: ReadonlyArray<{ id: string; top: number }>,
+  anchorY: number,
+  atBottom: boolean,
+): string | null {
+  if (entries.length === 0) return null;
+  if (atBottom) return entries[entries.length - 1].id;
+  let activeId: string | null = null;
+  let bestTop = Number.NEGATIVE_INFINITY;
+  for (const entry of entries) {
+    if (entry.top <= anchorY && entry.top > bestTop) {
+      bestTop = entry.top;
+      activeId = entry.id;
+    }
+  }
+  // 判定线在所有区块之上时，回退到文档顺序的第一个区块。
+  return activeId ?? entries[0].id;
+}
+
+/**
+ * 依据真实滚动口几何计算设置导航的最大高度（px）。上界取「滚动到顶时导航的
+ * 自然视口顶边」——必须用非 sticky 的布局祖先换算（见 SettingsNav），不能直接
+ * 对 sticky 当前矩形加 scrollTop，否则吸顶后会把 sticky 位移重复计入、高度随
+ * 滚动单调缩小。结果即该自然顶边到滚动口底边（扣除下内边距/呼吸）的可用高度；
+ * 极矮视口下可用空间可能很小，也绝不能用硬性下限突破它，否则末项反被裁出滚动口。
+ */
+export function settingsNavMaxHeightPx(args: {
+  mainBottom: number;
+  navTopAtScrollZero: number;
+  bottomReserve: number;
+}): number {
+  return Math.max(0, Math.round(args.mainBottom - args.navTopAtScrollZero - args.bottomReserve));
+}
+
+/** 深链/命令面板请求高亮某区块的窗口事件名：与导航点击复用同一 intent/锁定入口。 */
+export const SETTINGS_NAV_INTENT_EVENT = 'botmux:settings-nav-intent';
+
 /** 导航按 SETTINGS_SECTIONS 生成：它的顺序就是页面区块的顺序，导航与区块一一对应。 */
 export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.Element {
   const tr = props.tr;
+  const navRef = useRef<HTMLElement | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  // 点击锁定：多列瀑布里同一条判定线会穿过不同列的区块，纯几何无法唯一确定
+  // 高亮项；点击意图优先，锁定的区块仍在滚动口内时不被几何判定改写。
+  const clickPinRef = useRef<string | null>(null);
+  const armClickRef = useRef<(id: string) => void>(() => {});
   const groups: Array<{ module: string; items: SettingsSection[] }> = [];
   for (const section of SETTINGS_SECTIONS) {
     const last = groups[groups.length - 1];
     if (last?.module === section.module) last.items.push(section);
     else groups.push({ module: section.module, items: [section] });
   }
+
+  // 滚动联动：监听真正的页面滚动容器（桌面端是 <main>；无外壳的夹具/单测
+  // 退回 window），用 rAF 节流。导航自身在桌面端也是独立滚动容器，但只调整
+  // 自己的 scrollTop 把激活项带进可视区，不触发页面滚动。
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof document === 'undefined' || typeof nav.closest !== 'function') return;
+    const scroller = nav.closest('main');
+    const anchorGap = 96;
+    let frame = 0;
+    let settleTimer: number | null = null;
+    // 仅在「点击触发的平滑滚动」窗口内为 true：此期间滚动回调不做几何改判，
+    // 避免动画途中的中间坐标把点击项覆盖成别的列区块。首次收敛后即放开，之后
+    // 用户手动滚动恢复实时几何（点击锁定仍按区块是否在滚动口内生效）。
+    let suppressing = false;
+    const desktopMQ = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 981px)')
+      : null;
+    const scrollerPadBottom = scroller
+      ? Number.parseFloat(window.getComputedStyle(scroller).paddingBottom) || 0
+      : 0;
+
+    const clearSettle = () => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+    };
+
+    const revealActiveLink = (id: string | null) => {
+      if (!id || nav.scrollHeight <= nav.clientHeight + 1) return;
+      const link = nav.querySelector<HTMLElement>(`[data-section="${id}"]`);
+      if (!link) return;
+      const navBox = nav.getBoundingClientRect();
+      const linkBox = link.getBoundingClientRect();
+      const edge = 8;
+      if (linkBox.top < navBox.top + edge) {
+        nav.scrollTop -= navBox.top + edge - linkBox.top;
+      } else if (linkBox.bottom > navBox.bottom - edge) {
+        nav.scrollTop += linkBox.bottom - (navBox.bottom - edge);
+      }
+    };
+
+    const update = () => {
+      frame = 0;
+      const mainRect = scroller ? scroller.getBoundingClientRect() : null;
+      const anchorY = mainRect ? mainRect.top + anchorGap : anchorGap;
+      // P2 几何：按真实滚动口 + 导航在滚动到顶时的自然顶边约束高度，避免生产页
+      // .page-heading 把导航下推之后，限高框在首屏超出 main 可视底边被裁。
+      if (scroller && mainRect) {
+        if (desktopMQ?.matches) {
+          // nav 自身 sticky，吸顶后 rect.top 含 sticky 位移；用非 sticky 的
+          // 父网格 .settings-layout 换算滚动到顶时的自然顶边（grid align-start，
+          // 导航 border-top 与布局顶对齐），保证该值不随滚动变化。
+          const layout = nav.parentElement;
+          const naturalTopSource = layout ?? nav;
+          const navTopAtScrollZero = naturalTopSource.getBoundingClientRect().top + scroller.scrollTop;
+          const maxH = settingsNavMaxHeightPx({
+            mainBottom: mainRect.bottom,
+            navTopAtScrollZero,
+            bottomReserve: scrollerPadBottom + 8,
+          });
+          const nextMax = `${maxH}px`;
+          if (nav.style.maxHeight !== nextMax) nav.style.maxHeight = nextMax;
+        } else if (nav.style.maxHeight) {
+          nav.style.maxHeight = '';
+        }
+      }
+      const atBottom = scroller
+        ? scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4
+        : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
+      const entries = SETTINGS_SECTIONS
+        .map(section => {
+          const el = document.getElementById(section.id);
+          return el ? { id: section.id, top: el.getBoundingClientRect().top } : null;
+        })
+        .filter((entry): entry is { id: string; top: number } => entry !== null);
+      let next = pickActiveSettingsSection(entries, anchorY, atBottom);
+
+      const pinId = clickPinRef.current;
+      if (pinId) {
+        if (suppressing) {
+          // 点击平滑滚动途中：无条件保留点击项。
+          next = pinId;
+        } else {
+          const pinEl = document.getElementById(pinId);
+          if (pinEl) {
+            const r = pinEl.getBoundingClientRect();
+            const topEdge = mainRect ? mainRect.top : 0;
+            const bottomEdge = mainRect ? mainRect.bottom : window.innerHeight;
+            // 收敛后点击区块仍与滚动口相交（还在读它）就以点击意图为准；
+            // 已滚出可视区或跳到远处（如测试/锚点直接回顶）则交还几何 spy。
+            const stillVisible = r.bottom > topEdge + 4 && r.top < bottomEdge - 4;
+            if (stillVisible) next = pinId;
+            else clickPinRef.current = null;
+          } else {
+            clickPinRef.current = null;
+          }
+        }
+      }
+
+      setActiveId(previous => (previous === next ? previous : next));
+      revealActiveLink(next);
+    };
+    const schedule = () => {
+      if (!frame) frame = window.requestAnimationFrame(update);
+    };
+    // 滚动停止 160ms 后结束点击抑制窗口并做一次对账；抑制期间每次滚动事件都
+    // 重置计时，长平滑滚动不会提前解锁。收敛后的手动滚动不再进入抑制。
+    const armSettle = () => {
+      clearSettle();
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        suppressing = false;
+        schedule();
+      }, 160);
+    };
+    const onScroll = () => {
+      schedule();
+      if (suppressing) armSettle();
+    };
+    const armClick = (id: string) => {
+      clickPinRef.current = id;
+      suppressing = true;
+      setActiveId(id);
+      armSettle();
+    };
+    armClickRef.current = armClick;
+    const onIntent = (event: Event) => {
+      const id = (event as CustomEvent<unknown>).detail;
+      if (typeof id === 'string') armClick(id);
+    };
+    const onMQChange = () => schedule();
+
+    update();
+    window.addEventListener(SETTINGS_NAV_INTENT_EVENT, onIntent);
+    if (scroller) scroller.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', schedule);
+    desktopMQ?.addEventListener?.('change', onMQChange);
+    const content = nav.parentElement?.querySelector('.settings-content') ?? null;
+    const resizeObserver = typeof ResizeObserver !== 'undefined' && content
+      ? new ResizeObserver(schedule)
+      : null;
+    if (resizeObserver && content) resizeObserver.observe(content);
+
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      clearSettle();
+      armClickRef.current = () => {};
+      window.removeEventListener(SETTINGS_NAV_INTENT_EVENT, onIntent);
+      scroller?.removeEventListener('scroll', onScroll);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', schedule);
+      desktopMQ?.removeEventListener?.('change', onMQChange);
+      resizeObserver?.disconnect();
+    };
+  }, []);
+
   return (
-    <nav className="settings-nav" aria-label={tr('settings.title')}>
+    <nav ref={navRef} className="settings-nav" aria-label={tr('settings.title')}>
       {groups.map(group => (
         <div key={group.module} className="settings-nav-group">
           <p className="settings-nav-group-label">{tr(group.module)}</p>
@@ -1808,9 +2206,11 @@ export function SettingsNav(props: { tr: ReturnType<typeof useT> }): React.JSX.E
             <button
               key={item.id}
               type="button"
-              className="settings-nav-link"
+              className={`settings-nav-link${activeId === item.id ? ' is-active' : ''}`}
               data-section={item.id}
+              aria-current={activeId === item.id ? 'location' : undefined}
               onClick={() => {
+                armClickRef.current(item.id);
                 document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
               }}
             >
@@ -1845,17 +2245,24 @@ function LarkCliStatus(props: { settings: DashboardSettings['vcMeetingAgent'] })
   const tr = useT();
   const version = props.settings.larkCliVersion;
   const ready = typeof version === 'string' && props.settings.larkCliMeetsRequirement === true;
-  const text = ready
+  const pending = props.settings.larkCliProbePending === true;
+  const text = pending
+    ? tr('settings.larkCliChecking')
+    : ready
     ? tr('settings.larkCliReady', { version })
     : typeof version === 'string'
       ? tr('settings.larkCliOutdated', { version, minimum: props.settings.larkCliMinVersion ?? '-' })
       : tr('settings.larkCliMissing');
 
   return (
-    <div className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}>
+    <div
+      className={`settings-lark-cli-status ${ready ? 'is-ready' : 'is-warning'}`}
+      role="status"
+      data-lark-cli-state={pending ? 'pending' : ready ? 'ready' : typeof version === 'string' ? 'outdated' : 'missing'}
+    >
       <span aria-hidden="true" />
       <strong>{text}</strong>
-      {ready ? null : <code>npm i -g @larksuite/cli@latest</code>}
+      {ready || pending ? null : <code>npm i -g @larksuite/cli@latest</code>}
     </div>
   );
 }
@@ -3067,6 +3474,10 @@ export function OAuthRedirectBaseRow(props: {
   value: string;
   effectiveOAuthRedirectBase: string | null;
   oauthRedirectBaseSource: OAuthRedirectBaseSource;
+  platforms?: SettingsPlatformOption[];
+  repairBusy?: boolean;
+  repairMessage?: StatusMessage;
+  onRepair?(): void;
   disabled: boolean;
   onSave(value: string): Promise<void> | void;
 }) {
@@ -3091,6 +3502,21 @@ export function OAuthRedirectBaseRow(props: {
     if (props.disabled) return;
     void props.onSave('');
   };
+  const platformOptions = [
+    { value: '', label: tr('settings.oauthRedirectBaseSelectPlatform'), disabled: true },
+    ...(props.platforms ?? []).map(platform => {
+      const states = [
+        platform.primary ? tr('settings.oauthRedirectBasePrimaryPlatform') : '',
+        platform.running ? '' : tr('settings.oauthRedirectBaseOfflinePlatform'),
+      ].filter(Boolean).join(' · ');
+      return {
+        value: platform.machineBaseUrl,
+        label: `${new URL(platform.platformUrl).host} · ${platform.machineId}${states ? ` (${states})` : ''}`,
+        hint: tr('settings.oauthRedirectBasePlatformOptionHint', { url: platform.machineBaseUrl }),
+      };
+    }),
+  ];
+  const selectedPlatform = platformOptions.some(option => option.value === trimmed) ? trimmed : '';
 
   return (
     <div className="settings-subfield settings-oauth-redirect-base-editor">
@@ -3107,6 +3533,20 @@ export function OAuthRedirectBaseRow(props: {
           onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
         />
       </div>
+      {(props.platforms?.length ?? 0) > 0 ? (
+        <div className="settings-field-row" data-oauth-platform-picker>
+          <span>{tr('settings.oauthRedirectBaseBoundPlatforms')}</span>
+          <DropdownMenu
+            id="settings-oauth-platform-select"
+            ariaLabel={tr('settings.oauthRedirectBaseBoundPlatforms')}
+            disabled={props.disabled}
+            value={selectedPlatform}
+            label={dropdownLabel(platformOptions, selectedPlatform)}
+            options={platformOptions}
+            onChange={value => { if (value) setDraft(value); }}
+          />
+        </div>
+      ) : null}
       <p className="settings-subfield-hint" data-oauth-redirect-base-preview>
         {automatic && !dirty && trimmed
           ? tr('settings.oauthRedirectBasePlatformAuto', { url: `${trimmed}/oauth/callback` })
@@ -3135,6 +3575,16 @@ export function OAuthRedirectBaseRow(props: {
             {tr('settings.oauthRedirectBaseUseLoopback')}
           </button>
         ) : null}
+        {props.onRepair ? (
+          <button
+            type="button"
+            data-action="oauth-redirect-repair-all"
+            disabled={props.disabled || props.repairBusy}
+            onClick={() => props.onRepair?.()}
+          >
+            {props.repairBusy ? tr('settings.oauthRedirectRepairBusy') : tr('settings.oauthRedirectRepairAll')}
+          </button>
+        ) : null}
         <button
           type="button"
           className="page-primary-action"
@@ -3145,87 +3595,9 @@ export function OAuthRedirectBaseRow(props: {
           {tr('settings.oauthRedirectBaseSave')}
         </button>
       </div>
-    </div>
-  );
-}
-
-function TraexPluginEditor(props: {
-  value: DashboardSettings['herdrTraexPlugin'];
-  disabled: boolean;
-  onSave(patch: { source: string; ref: string }): Promise<void>;
-}) {
-  const tr = useT();
-  const [source, setSource] = useState(props.value.source);
-  const [ref, setRef] = useState(props.value.ref);
-  useEffect(() => {
-    setSource(props.value.source);
-    setRef(props.value.ref);
-  }, [props.value.source, props.value.ref]);
-
-  const normalizedSource = source.trim();
-  const normalizedRef = ref.trim();
-  const dirty = normalizedSource !== props.value.source.trim() || normalizedRef !== props.value.ref.trim();
-  const submit = () => {
-    if (props.disabled || !dirty) return;
-    void props.onSave({ source: normalizedSource, ref: normalizedRef });
-  };
-
-  return (
-    <div className="settings-subfield">
-      <div className="settings-field-row">
-        <FieldTitle help={tr('settings.herdrTraexPluginSourceHelp')}>{tr('settings.herdrTraexPluginSource')}</FieldTitle>
-        <input
-          className="settings-text-input"
-          type="text"
-          value={source}
-          placeholder={tr('settings.herdrTraexPluginSourcePlaceholder')}
-          disabled={props.disabled}
-          onChange={event => setSource(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
-        />
-      </div>
-      <div className="settings-field-row">
-        <FieldTitle help={tr('settings.herdrTraexPluginRefHelp')}>{tr('settings.herdrTraexPluginRef')}</FieldTitle>
-        <input
-          className="settings-text-input"
-          type="text"
-          value={ref}
-          placeholder={tr('settings.herdrTraexPluginRefPlaceholder')}
-          disabled={props.disabled}
-          onChange={event => setRef(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
-        />
-      </div>
-      {normalizedSource ? null : (
-        <p className="hint-warn-inline settings-subfield-hint">{tr('settings.herdrTraexPluginSourceRequired')}</p>
-      )}
-      {props.value.recommendedSource
-        && (normalizedSource !== props.value.recommendedSource || normalizedRef !== props.value.recommendedRef) ? (
-          <p className="settings-subfield-hint">
-            {tr('settings.herdrTraexPluginRecommended')}{' '}
-            <button
-              type="button"
-              className="settings-inline-link"
-              disabled={props.disabled}
-              onClick={() => {
-                setSource(props.value.recommendedSource);
-                setRef(props.value.recommendedRef);
-              }}
-            >
-              {props.value.recommendedSource}{props.value.recommendedRef ? ` @ ${props.value.recommendedRef}` : ''}
-            </button>
-          </p>
-        ) : null}
-      <div className="actions">
-        <button
-          type="button"
-          className="page-primary-action"
-          disabled={props.disabled || !dirty}
-          onClick={submit}
-        >
-          {tr('settings.herdrTraexPluginSave')}
-        </button>
-      </div>
+      {props.repairMessage ? (
+        <p className={props.repairMessage.cls} data-oauth-redirect-repair-message>{props.repairMessage.text}</p>
+      ) : null}
     </div>
   );
 }

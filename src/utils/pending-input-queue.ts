@@ -92,6 +92,12 @@ export interface PendingCliInput {
    * the original turn id for reply attribution but is never merged with a
    * later user input. */
   traexAutoModelRecovery?: true;
+  /** The exact unwritten at-most-once head is committed to survive the planned
+   * in-worker TraeX catalog model-switch restart (preservePending) so it is
+   * submitted once on the replacement process. A crash/non-intentional backend
+   * exit still drops it; the marker only relaxes the drop under intentional
+   * restart. Set on the specific item, never on the whole queue. */
+  traexSwitchPreserveUnwritten?: true;
   /** Captured before teardown; only the host can authorize its new runtime. */
   traexAutoModelContinuation?: import('../services/session-contract.js').RuntimeExecutionContinuation;
   traexAutoModelContinuationDeadlineAt?: number;
@@ -192,9 +198,12 @@ export function handoffQueuedDurableInputsOnBackendExit(
 }
 
 /** Remove only at-most-once inputs whose backend generation ended. Ordinary
- * inputs and an intentional TraeX recovery restart keep their existing queue
- * ownership. Returning the exact removed items lets probes prove that a
- * deferred precheck cannot recreate them after the daemon terminalizes them. */
+ * inputs keep their existing queue ownership. Under an intentional restart,
+ * TraeX recovery items and the exact unwritten head of a planned catalog model
+ * switch (`traexSwitchPreserveUnwritten`) are preserved; a crash exit drops
+ * every at-most-once item. Returning the exact removed items lets probes prove
+ * that a deferred precheck cannot recreate them after the daemon terminalizes
+ * them. */
 export function dropNoReplayPendingInputsOnBackendExit(
   pending: PendingCliInput[],
   opts: { intentionalRestart: boolean },
@@ -202,7 +211,9 @@ export function dropNoReplayPendingInputsOnBackendExit(
   const dropped: PendingCliInput[] = [];
   for (let index = pending.length - 1; index >= 0; index -= 1) {
     const item = pending[index]!;
-    if (item.noReplay !== true || (opts.intentionalRestart && item.traexAutoModelRecovery)) continue;
+    if (item.noReplay !== true) continue;
+    if (opts.intentionalRestart
+      && (item.traexAutoModelRecovery || item.traexSwitchPreserveUnwritten)) continue;
     dropped.unshift(item);
     pending.splice(index, 1);
   }
@@ -224,10 +235,13 @@ export function inputForcesSerialTurn(
     queueAfterActiveTurn?: true;
     trustedCaller?: Pick<TrustedCaller, 'taskContinuation'>;
   },
-  activeCaller?: Pick<TrustedCaller, 'taskContinuation'>,
+  activeCaller?: Pick<TrustedCaller, 'taskContinuation' | 'source'>,
 ): boolean {
   return input.queueAfterActiveTurn === true
     || !!input.trustedCaller?.taskContinuation
+    // A scheduled creator and a human may have the same open_id, but
+    // their process proofs and turn authority must never be shared.
+    || activeCaller?.source === 'schedule_creator'
     || !!activeCaller?.taskContinuation;
 }
 
@@ -656,12 +670,36 @@ export function isHeldBotInput(item: PendingCliInput): boolean {
     && !(item.turnId && parseScheduledTurnId(item.turnId) !== null);
 }
 
-/** A held bot input waits for the CLI's VISIBLE turn, not for the CLI to go
- *  fully idle: once the main turn has closed and only background work keeps
- *  the CLI busy (Claude Code reports OSC 7501 `working` while a background
- *  Bash / Agent / Monitor runs), a write starts a turn of its own — exactly
- *  what an ordinary message gets. The other type-ahead gates still apply. */
-export function heldBotInputAllowsTypeAhead(
+/** A schedule run (automatic, manual or legacy ownerless) queued behind the
+ *  active turn. Runs with a delivery owner of their own (durable attempt,
+ *  continuation, activation, meeting, Codex App, at-most-once, failed-turn
+ *  recovery) are not included and keep their own rules. A schedule's recovery
+ *  run keeps the schedule creator as its caller; its run marker names the
+ *  turn it recovers. */
+export function isQueuedScheduleRun(item: PendingCliInput): boolean {
+  return item.queueAfterActiveTurn === true
+    && !!item.turnId && parseScheduledTurnId(item.turnId) !== null
+    && !item.scheduledRun?.recoveryOfTurnId
+    && isPromotableScheduleItem(item)
+    && !hasHardPromotionBarrier(item);
+}
+
+/** Queued inputs that wait for the CLI's VISIBLE turn, not for the CLI to go
+ *  fully idle: a held bot→bot input and a queued schedule run. Once the main
+ *  turn has closed and only background work keeps the CLI busy (Claude Code
+ *  reports OSC 7501 `working` while a background Bash / Agent / Monitor runs,
+ *  for hours if the task is a long wait), a write starts a turn of its own —
+ *  exactly what an ordinary message gets. A schedule that waited for full
+ *  idle instead never ran, and every input queued behind it but not allowed
+ *  to pass it (a callerless dispatch report, and a human behind that) waited
+ *  with it. Group serial inputs and workflow handoffs keep the prompt-ready
+ *  wait. */
+export function waitsForVisibleTurnOnly(item: PendingCliInput): boolean {
+  return isHeldBotInput(item) || isQueuedScheduleRun(item);
+}
+
+/** The other type-ahead gates still apply at that boundary. */
+export function visibleTurnInputAllowsTypeAhead(
   adapterSupportsTypeAhead: boolean,
   durableTurnInFlight: boolean,
   next: PendingCliInput | undefined,
@@ -672,7 +710,7 @@ export function heldBotInputAllowsTypeAhead(
     && adapterSupportsTypeAhead
     && !durableTurnInFlight
     && !directRpcTurnInFlight
-    && !!next && isHeldBotInput(next);
+    && !!next && waitsForVisibleTurnOnly(next);
 }
 
 /** Compare the bounded source human with the candidate using the same

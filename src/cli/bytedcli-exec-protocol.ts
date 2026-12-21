@@ -28,7 +28,7 @@ export const BYTEDCLI_EXEC_ERROR_CODES = [
   'invalid_request', 'unsupported_operation', 'unsupported_cli_version', 'broker_disabled',
   'broker_containment_unavailable', 'execution_unverified', 'execution_stale', 'permission_denied',
   'personal_auth_control_required', 'actor_required', 'actor_auth_required', 'actor_identity_unverified', 'machine_auth_required',
-  'region_auth_required', 'authorization_revoked', 'binding_changed', 'delegation_revoked',
+  'region_auth_required', 'gdpr_login_required', 'authorization_revoked', 'binding_changed', 'delegation_revoked',
   'policy_changed', 'operation_policy_invalid', 'operation_disabled', 'busy', 'timeout', 'cancelled', 'input_limit', 'output_limit', 'audit_unavailable',
   'executor_unavailable', 'git_host_required', 'upstream_failed', 'write_outcome_unknown', 'internal_error',
 ] as const;
@@ -189,7 +189,7 @@ export function parseBytedcliExecResponse(raw: unknown): BytedcliExecResponse {
   decodeBytedcliBase64(rec.stderrBase64, BYTEDCLI_EXEC_LIMITS.outputBytes - stdout.length, 'stderr');
   let commandDeclarations: readonly BytedcliCustomCommandRule[] | undefined;
   if (rec.commandDeclarations !== undefined) {
-    if (!/^unknown\.[a-f0-9]{64}$/.test(rec.operationId as string)
+    if (rec.operationId === 'unparsed'
       || !['read','write','unknown'].includes(rec.operationEffect as string)
       || JSON.stringify(rec.commandDeclarations).length > BYTEDCLI_EXEC_LIMITS.responseMetadataBytes - 4096) fail('command declarations');
     try { commandDeclarations = Object.freeze(bytedcliPolicyArray(rec.commandDeclarations,256).map(parseBytedcliCommandDeclaration)); }

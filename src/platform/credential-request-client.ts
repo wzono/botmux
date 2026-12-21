@@ -11,15 +11,9 @@
  * Shape mirrors `credential-grant-client.ts`: binding + http are injectable so
  * the client is testable without a platform, and it never throws.
  */
-import { postJson } from './platform-http.js';
+import { getJson, postJson } from './platform-http.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from './binding.js';
-import {
-  parseHostedTurnConsent,
-  validHostedTurnGrantSource,
-  withHardTimeout,
-  type HostedTurnConsent,
-  type HostedTurnGrantSource,
-} from './credential-grant-client.js';
+import { parseHostedTurnConsent, withHardTimeout, type HostedTurnConsent } from './credential-grant-client.js';
 import type { TriggerUserAuthTool } from '../services/trigger-user-auth.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 
@@ -48,13 +42,19 @@ export interface CredentialRequest {
   sessionId?: string;
   turnId?: string;
   platformUrl?: string;
-  hostedTurn?: HostedTurnGrantSource;
   /** Optional inbound-message position for a platform-delivered conversation card. */
   replyAnchor?: CredentialRequestReplyAnchor;
+  /** Direct Bot: suppress the platform DM only when its caller will deliver the
+   * request-bound card itself. An explicit false retries the same deduped request
+   * with the platform DM as fallback. */
+  skipDm?: boolean;
 }
 
 export interface CredentialRequestMetadata {
   requestId?: string;
+  /** Same-origin, canonical /credentials?request=<id> URL. It never contains a
+   * token or credential, including when the platform response added parameters. */
+  authorizeUrl?: string;
   expiresAt?: number;
   turnGrantId?: string;
   hostedTurn?: HostedTurnConsent;
@@ -83,7 +83,75 @@ export type CredentialRequestResult = ({ ok: true } & CredentialRequestOutcome) 
 export interface CredentialRequestClientOptions {
   binding?: { platformUrl: string; machineToken: string; machineId: string } | null;
   timeoutMs?: number;
-  http?: { post: typeof postJson };
+  http?: { post: typeof postJson; get?: typeof getJson };
+}
+
+export const CREDENTIAL_REQUEST_STATUS_PATH = (requestId: string) =>
+  `${CREDENTIAL_REQUEST_PATH}/${encodeURIComponent(requestId)}/status`;
+
+/** Build the only authorization URL a direct Bot may put on its in-place card.
+ * The request id is public routing state, not an OAuth token or a credential. */
+export function credentialRequestAuthorizeUrl(requestId: string, platformUrl: string): string {
+  const url = new URL('/credentials', new URL(platformUrl).origin);
+  url.searchParams.set('request', requestId);
+  return url.toString();
+}
+
+function parseAuthorizeUrl(raw: unknown, requestId: unknown, platformUrl: string): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || typeof requestId !== 'string') return null;
+  try {
+    const candidate = new URL(raw);
+    const binding = new URL(platformUrl);
+    if (candidate.origin !== binding.origin || candidate.pathname !== '/credentials'
+      || candidate.username || candidate.password || candidate.hash
+      || candidate.searchParams.get('request') !== requestId) return null;
+    // Canonicalize rather than forwarding any additional platform query values.
+    return credentialRequestAuthorizeUrl(requestId, platformUrl);
+  } catch { return null; }
+}
+
+export type CredentialRequestStatus = 'pending' | 'ready' | 'expired' | 'cancelled';
+export type CredentialRequestStatusResult =
+  | { ok: true; requestId: string; status: CredentialRequestStatus; expiresAt: number }
+  | { ok: false; reason: 'unbound' | 'not_deployed' }
+  | { ok: false; reason: 'failed'; detail: string };
+
+/** Machine-auth status lookup. Any 404 means an old platform without the new
+ * status endpoint, so callers stop polling and retain their legacy behavior. */
+export async function getCredentialRequestStatus(
+  requestId: string,
+  opts: CredentialRequestClientOptions & { platformUrl?: string } = {},
+): Promise<CredentialRequestStatusResult> {
+  try {
+    if (!/^[A-Za-z0-9._:-]{1,200}$/.test(requestId)) {
+      return { ok: false, reason: 'failed', detail: 'invalid requestId' };
+    }
+    const binding = resolveBinding(opts, opts.platformUrl);
+    if (!binding) return { ok: false, reason: 'unbound' };
+    const url = `${binding.platformUrl.replace(/\/+$/, '')}${CREDENTIAL_REQUEST_STATUS_PATH(requestId)}`;
+    new URL(url);
+    const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    const get = opts.http?.get ?? getJson;
+    const response = await withHardTimeout(signal => get(url, {
+      headers: { authorization: `Bearer ${binding.machineToken}` },
+      timeoutMs, freshConnection: true, signal,
+    }), timeoutMs);
+    if (response.status === 404) return { ok: false, reason: 'not_deployed' };
+    const rec = (response.json && typeof response.json === 'object' ? response.json : {}) as Record<string, unknown>;
+    const error = typeof rec.error === 'string' ? rec.error : '';
+    if (response.status < 200 || response.status >= 300) {
+      return { ok: false, reason: 'failed', detail: `http ${response.status}${error ? ` ${error}` : ''}` };
+    }
+    if (rec.ok !== true || rec.requestId !== requestId
+      || !['pending', 'ready', 'expired', 'cancelled'].includes(String(rec.status))
+      || typeof rec.expiresAt !== 'number' || !Number.isSafeInteger(rec.expiresAt) || rec.expiresAt <= 0) {
+      return { ok: false, reason: 'failed', detail: 'invalid status response' };
+    }
+    return { ok: true, requestId, status: rec.status as CredentialRequestStatus, expiresAt: rec.expiresAt };
+  } catch (error) {
+    return { ok: false, reason: 'failed', detail: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 function resolveBinding(opts: CredentialRequestClientOptions, platformUrl?: string) {
@@ -142,13 +210,11 @@ export async function requestCredentialAuthorization(
   }
 }
 
-function responseMetadata(
-  rec: Record<string, unknown>,
-  platformUrl: string,
-  expectedTurnGrantId?: string,
-): CredentialRequestMetadata | null {
-  const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn, expectedTurnGrantId);
+function responseMetadata(rec: Record<string, unknown>, platformUrl: string): CredentialRequestMetadata | null {
+  const hostedTurn = parseHostedTurnConsent(platformUrl, rec.hostedTurn);
   if (hostedTurn === null) return null;
+  const authorizeUrl = parseAuthorizeUrl(rec.authorizeUrl, rec.requestId, platformUrl);
+  if (authorizeUrl === null) return null;
   if (rec.requestId !== undefined
     && (typeof rec.requestId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(rec.requestId))) return null;
   if (rec.expiresAt !== undefined
@@ -156,9 +222,9 @@ function responseMetadata(
   if (rec.turnGrantId !== undefined
     && (typeof rec.turnGrantId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(rec.turnGrantId))) return null;
   if (hostedTurn && rec.turnGrantId !== undefined && rec.turnGrantId !== hostedTurn.turnGrantId) return null;
-  if (expectedTurnGrantId !== undefined && rec.turnGrantId !== undefined && rec.turnGrantId !== expectedTurnGrantId) return null;
   return {
     ...(rec.requestId !== undefined ? { requestId: rec.requestId as string } : {}),
+    ...(authorizeUrl ? { authorizeUrl } : {}),
     ...(rec.expiresAt !== undefined ? { expiresAt: rec.expiresAt as number } : {}),
     ...((hostedTurn ?? rec.turnGrantId !== undefined)
       ? { turnGrantId: hostedTurn?.turnGrantId ?? rec.turnGrantId as string } : {}),
@@ -169,9 +235,6 @@ function responseMetadata(
 async function requestInner(req: CredentialRequest, opts: CredentialRequestClientOptions): Promise<CredentialRequestResult> {
   const binding = resolveBinding(opts, req.platformUrl);
   if (!binding) return { ok: false, reason: 'unbound' };
-  if (!validHostedTurnGrantSource(req.hostedTurn)) {
-    return { ok: false, reason: 'failed', detail: 'invalid_hosted_turn' };
-  }
   const http = opts.http ?? { post: postJson };
   const url = `${binding.platformUrl.replace(/\/+$/, '')}${CREDENTIAL_REQUEST_PATH}`;
   const validMessageId = (value: unknown): value is string =>
@@ -187,15 +250,11 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
     ...(req.scopes?.length ? { scopes: req.scopes } : {}),
     ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
     ...(req.turnId !== undefined ? { turnId: req.turnId } : {}),
+    ...(typeof req.skipDm === 'boolean' ? { skipDm: req.skipDm } : {}),
     ...(replyToMessageId ? { replyToMessageId } : {}),
     ...(rootMessageId ? { rootMessageId } : {}),
     ...((replyToMessageId ?? rootMessageId) && typeof req.replyAnchor?.replyInThread === 'boolean'
       ? { replyInThread: req.replyAnchor.replyInThread } : {}),
-    ...(req.hostedTurn ? {
-      ...(req.hostedTurn.turnProof !== undefined ? { turnProof: req.hostedTurn.turnProof } : {}),
-      turnGrantId: req.hostedTurn.turnGrantId,
-      requestDigest: req.hostedTurn.requestDigest,
-    } : {}),
     machineId: binding.machineId,
   };
   const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -213,7 +272,7 @@ async function requestInner(req: CredentialRequest, opts: CredentialRequestClien
   if (status < 200 || status >= 300) return classify(status, json);
   const rec = (json && typeof json === 'object' ? json : {}) as Record<string, unknown>;
   if (rec.ok !== true) return { ok: false, reason: 'failed', detail: 'ok flag missing',writeOutcomeUnknown:true };
-  const metadata = responseMetadata(rec, binding.platformUrl, req.hostedTurn?.turnGrantId);
+  const metadata = responseMetadata(rec, binding.platformUrl);
   if (!metadata) return { ok: false, reason: 'failed', detail: 'invalid response metadata',writeOutcomeUnknown:true };
   switch (rec.status) {
     case 'ready': return { ok: true, status: 'ready', ...metadata };

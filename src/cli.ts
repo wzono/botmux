@@ -292,6 +292,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
+import { groupContextBlocksHistory } from './services/group-context-settings-store.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
@@ -303,7 +304,8 @@ import {
   selectUnifiedTransportProvenanceOwner,
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
-import { readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { supportsTaskSummary } from './services/task-progress-activity.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -2110,7 +2112,6 @@ async function promptEditBotConfig(
   printInputHelp('会话后端 backendType', [
     '可选。pty 更轻量；tmux 支持 adopt 和 Web Terminal 附着；herdr 支持托管持久会话；zmx >= 0.7.0 提供纯文本持久会话 + 本机 attach（无 Web TUI）；zellij 为实验后端（需 zellij >= 0.44）。',
     'hc 基于 herdr-core 运行持久会话，需显式选用，本机要有 herdr-core >= 0.1.19（Linux / macOS，botmux 不自动安装）。',
-    '选择 traex + herdr 时，可在 Dashboard Settings 中开启 TraeX herdr plugin opt-in 并填写可信插件 spec；默认不会自动安装第三方插件。',
     '留空保留当前值；输入 - 回到全局默认（未设置 BACKEND_TYPE 时为 tmux）；接受 pty / tmux / herdr / zellij / zmx / hc。',
   ]);
   input.backendType = await ask(rl, `会话后端 backendType [${formatOptionalValue(bot.backendType)}]: `);
@@ -3730,6 +3731,7 @@ async function cmdStart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   if (allowEmpty) {
     const validation = validateBotConfigEntries(initialBots);
@@ -4252,6 +4254,7 @@ async function cmdRestart(): Promise<void> {
     console.error('   请先运行: botmux setup');
     process.exit(1);
   }
+  (await import('./core/bytedcli-registry-host-context.js')).initializeBytedcliConfiguration();
   const initialBots = loadBotsJson();
   const initialValidation = validateBotConfigEntries(initialBots);
   if (!initialValidation.ok) {
@@ -5729,6 +5732,7 @@ interface AdoptedFromData {
 interface SessionData {
   sessionId: string;
   dutyPrivateTranscript?: boolean;
+  hiddenThinkingTurns?: import('./types.js').Session['hiddenThinkingTurns'];
   followThreadEpoch?: string;
   messageListenerRun?: import('./core/message-listener-silence.js').SilentMessageListenerRun;
   chatId: string;
@@ -7495,6 +7499,87 @@ async function cmdDelete(): Promise<void> {
   }
   console.log(`\n已关闭 ${closed} 个会话${offline ? `（${offline} 个离线收口）` : ''}${failed ? `，${failed} 个失败` : ''}${residual ? `，${residual} 个有残留需人工清理` : ''}`);
   if (failed > 0) process.exitCode = 1;
+}
+
+/**
+ * `botmux protected-topic enable|rollback|check` — migrate ONE existing topic
+ * to the generic protected-result plugin-slot delivery, or roll one committed
+ * migration back. Host-only; the owning bot must be stopped (the store must not
+ * be held). See services/protected-topic-migration.ts.
+ */
+async function cmdProtectedTopic(argv: string[]): Promise<void> {
+  const usage = [
+    '用法:',
+    '  botmux protected-topic check    --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic enable   --bot <appId> --session <完整会话ID>',
+    '  botmux protected-topic rollback --bot <appId> --session <完整会话ID> --migration <迁移编号>',
+    '  会话所属机器人必须已停止（botmux stop-bot），一次只处理一个话题。',
+    '  注意：enable 只改变该话题迁移之后的结果投递，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容；rollback 仅还原策略字段。',
+  ].join('\n');
+  const sub = argv[0];
+  const flag = (name: string): string | undefined => {
+    const i = argv.indexOf(name);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const appId = flag('--bot');
+  const sessionId = flag('--session');
+  const migrationId = flag('--migration');
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  if (!['check', 'enable', 'rollback'].includes(sub ?? '') || !appId || !sessionId || !uuid.test(sessionId)
+      || (sub === 'rollback' && !migrationId)) {
+    console.error(usage);
+    process.exit(1);
+  }
+  if (isolatedCliProcess()) {
+    console.error(`❌ ${ISOLATED_CLI_OFFLINE_ERROR}`);
+    process.exit(1);
+  }
+  const migration = await import('./services/protected-topic-migration.js');
+  const { readFleetStatus, fleetCommandPath, resolveFleetBotByAppId } = await import('./core/fleet-runtime.js');
+  const { readFleetCommands } = await import('./core/fleet-command-queue.js');
+  const { readSessionRowSnapshot } = await import('./services/session-store.js');
+  const { getLoadedConfigPath } = await import('./bot-registry.js');
+  const dataDir = resolveDataDir();
+  const loadConfig = (): import('./services/protected-topic-migration.js').ProtectedTopicConfig => ({
+    bot: loadBotConfigs().find(b => b.larkAppId === appId) as import('./services/protected-topic-migration.js').ProtectedTopicBotFacts | undefined,
+  });
+  // Resolve once to learn which bots config file is authoritative; the real
+  // read happens again inside the stop window.
+  loadConfig();
+  const window = migration.fleetStopWindow({
+    fleetLockTarget: PM2_FLEET_MUTATION_LOCK_TARGET,
+    configLockTargets: [getLoadedConfigPath() ?? BOTS_JSON_FILE, globalConfigPath()],
+    member: { appId: appId!, name: resolveFleetBotByAppId(appId!)?.name },
+    readStatus: () => readFleetStatus(),
+    readCommands: () => readFleetCommands(fleetCommandPath()),
+  });
+  const report = (r: { outcome: string } & Record<string, unknown>): never => {
+    const ok = r.outcome === 'applied' || r.outcome === 'rolled_back' || r.outcome === 'eligible';
+    console.log(JSON.stringify(r));
+    process.exit(ok ? 0 : 2);
+  };
+  // The operator-facing warning must not live only in --help/PR text: this
+  // migration changes future delivery only and can never retroactively isolate
+  // or remove history already in the model transcript.
+  if (sub === 'enable' || sub === 'rollback') {
+    console.error('⚠ 该操作只改变此话题之后的受保护结果投递策略，不会回溯、清除或隔离此前已进入模型上下文/会话记录的历史内容。');
+  }
+  if (sub === 'check') {
+    // Read-only: no locks, no schema bootstrap, no lease claim.
+    const read = readSessionRowSnapshot({ sessionId: sessionId!, larkAppId: appId! }, dataDir);
+    if (read.outcome !== 'ok') report(read);
+    const cfg = loadConfig();
+    const reasons = [
+      ...window.refusals(),
+      ...migration.protectedBotRefusals(cfg),
+      ...migration.protectedRowRefusals((read as { row: import('./types.js').Session }).row, cfg.bot),
+    ];
+    report(reasons.length ? { outcome: 'refused', reasons } : { outcome: 'eligible' });
+  }
+  if (sub === 'enable') {
+    report(migration.enableProtectedTopic({ appId: appId!, sessionId: sessionId!, dataDir, window, loadConfig }) as { outcome: string });
+  }
+  report(migration.rollbackProtectedTopic({ appId: appId!, sessionId: sessionId!, migrationId: migrationId!, dataDir, window }) as { outcome: string });
 }
 
 /**
@@ -9860,7 +9945,7 @@ const SEND_HELP_BODY = [
   '                                       默认 app（应用内）；sms/phone 会消耗租户额度。',
   '                                       主消息已发出后加急失败不会重发消息。',
   '       --anyway                        跳过「@ 到活跃子 bot」护栏强发（见下）',
-  '    @ 硬门：每条回复须三选一 --mention/--mention-back/--no-mention，否则报错不发。',
+  '    原群原位置普通文本或卡片 final 可默认提醒已确认的本轮真人发起人（无其他收件人时）。其他情况显式三选一 --mention/--mention-back/--no-mention，否则报错不发。',
   '    按内容价值选：有实质结论要对方看/确认/决策→--mention-back(或--mention点名)；',
   '    纯记录/低优先级进度/简短确认→--no-mention；没信息量的"收到"不如不发。',
   '    Bot→Bot 默认进入 Queue：对方正在跑一轮时，消息等这一轮结束再输入，不插进去。',
@@ -9889,6 +9974,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --title <text>           换掉待答卡标题（≤60 字纯文本）；作答后标题保留，只换颜色',
   '  ask buttons --template <color>       待答卡顶条颜色：blue/wathet/turquoise/green/yellow/orange/red/carmine/violet/purple/indigo/grey',
   '  ask buttons --body-file <md>         问题上方的 Markdown 正文（UTF-8，≤8 KiB）；其中的 <at> 会被去掉，只有 --mention 能 @ 人；不能与 --diff 同用',
+  '  ask buttons --layout dropdown        与 --questions-file 一起使用，选项与输入同表单，底部并列提交、取消',
   '  ask buttons --layout row             选项排成底部一排按钮，点一下即提交（自动打开 --quick）；仅单题单选，',
   '                                       2–4 个选项且每个标签 ≤12 字，否则仍按竖排显示；不能与 --multi、--questions-file 同用',
   '  ask buttons --timeout-default <key>  超时无人作答时按该 key 处理：stdout 照样给 key，但 timedOut=true、defaultApplied=true，退出码 125；',
@@ -9944,6 +10030,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
   token create|list|revoke
               管理可吊销的细粒度 API Bearer Token（仅宿主终端；AI CLI 会话/沙箱内拒绝）
   wiki init|inbox|lint|index  管理 Compiled Wiki 知识库（初始化、便签写入、Lint 与 L1 索引；会话/沙箱内仅允许只读）
+  trace export|import|stats   导出脱敏 Trace 包、导入聚合到团队 Hub 与查看统计（会话/沙箱内仅允许 stats）
   device enroll|status|logout
               在宿主终端注册、查看或清除 desktop device 凭证（AI CLI 会话内拒绝）
   agy-accounts list|save|login|use|next|enable|disable|remove|clear-cooldown|auto-rotate|sync
@@ -12234,6 +12321,10 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
+  if (groupContextBlocksHistory(appId, s.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取群历史。请用户补充必要信息。');
+    process.exit(1);
+  }
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12427,6 +12518,10 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
+  if (groupContextBlocksHistory(appId, quotedSession.chatId, resolveDataDir())) {
+    console.error('Context Sharing: 当前客户端未验证历史原文不落盘，无法读取引用或下载附件。请用户补充必要信息。');
+    process.exit(1);
+  }
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
   const chatLocked = remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
@@ -12448,6 +12543,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       decorate: message => decorateSessionCliLinkRefResult({
         sessionId: sid, appId, sourceType: 'quoted', sourceId: message.messageId, value: message,
       }),
+      isChatBlocked: chatId => groupContextBlocksHistory(appId, chatId ?? '', resolveDataDir()),
     });
     const result = await runProtectedHostSessionToolRead({ appId, sessionId: sid, chatId: quotedSession.chatId, work: read });
     if (readOptions.batch) {
@@ -18506,10 +18602,13 @@ async function cmdSend(
             isWithdrawn: error => error instanceof MessageWithdrawnError,
             render: record => {
               const botCfg = getBot(appId).config;
+              const cliId = s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId;
+              const hidden = s.hiddenThinkingTurns?.includes(record.turnId);
               const taskProgress = readRenderableSessionTaskProgress({
                 larkAppId: appId,
                 sessionId: sid,
-                cliId: s.cliLaunchSnapshot?.cliId ?? s.cliId ?? botCfg.cliId,
+                cliId,
+                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
                 fresh: effectiveResponseKind === 'final',
@@ -18521,6 +18620,7 @@ async function cmdSend(
                 showEffortSource: resolveReplyFooterPolicy(renderSnapshot.footerPreferences).effortSource,
                 canStop: replyCardPresentation(botCfg, targetChatId).canStop && botCfg.codexRpcInput !== true,
                 preserveStoredAskFooter: true,
+                codexSummary: supportsTaskSummary(cliId) && !hidden && isBotTaskProgressEnabled(appId),
                 ...(taskProgress ? { taskProgress } : {}),
               }), oncallGroupPolicy, s.chatId, s.chatType, { appId, sessionId: sid, questionId: record.turnId,
                 phase: record.finalCard ? 'final' : 'first', nativeLink: nativeOncallLink, privateIntake: privateOncallIntake });
@@ -23087,7 +23187,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
     const bodyFile = shellValue('--body-file', 'body_invalid');
     const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
-    if (layout && (multiSelect || hasQuestionsFile)) {
+    if (layout === 'row' && (multiSelect || hasQuestionsFile)) {
       throw new AskArgsError('layout_invalid', '--layout row 只用于单题单选，不能与 --multi 或 --questions-file 混用');
     }
     if (bodyFile !== undefined) {
@@ -23142,6 +23242,12 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       catch { throw new AskArgsError('questions_invalid', '--questions-file 无法读取'); }
       questions = parseAskQuestionsFile(raw);
     } else options = parseAskOptions(optionsRaw);
+    if (layout === 'dropdown') {
+      const { supportsDropdownAskForm } = await import('./core/ask-form.js');
+      if (!questions || !supportsDropdownAskForm(questions)) {
+        throw new AskArgsError('layout_invalid', '--layout dropdown 需要 --questions-file，且表单包含选择题与输入字段');
+      }
+    }
     if (noTextReply && questions?.some(q => q.inputMode === 'text')) {
       throw new AskArgsError('questions_invalid', '--no-text-reply 不能用于纯文本回复问题（inputMode: "text"）');
     }
@@ -23340,6 +23446,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       timedOut: result.kind === 'timedOut',
       // Only callers that asked for a default see the field, so other stdout stays byte-identical.
       ...(timeoutDefaultKey !== undefined ? { defaultApplied } : {}),
+      ...(result.kind === 'invalidated' && result.failureCode === 'user_cancelled' ? { cancelled: true } : {}),
     };
     stdoutPayload = JSON.stringify(out) + '\n';
   } else if (defaultApplied) {
@@ -23395,6 +23502,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
       console.error(`botmux ask: 超时（${timeoutMs / 1000}s），无回复`);
       process.exit(124);
     case 'invalidated':
+      if (result.failureCode === 'user_cancelled') {
+        console.error('botmux ask: 已取消');
+        process.exit(3);
+      }
       if (result.failureCode === 'click_only_card_not_interactive') {
         console.error('botmux ask: --no-text-reply 的题目/选项过多，卡片无法保留可点选控件（会降级成无按钮列表）。请减少题目或选项，或去掉 --no-text-reply 允许在话题里文字作答。');
         process.exit(2);
@@ -25614,6 +25725,8 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'qoder-runner') await import('./qoder-runner.js');
   else if (__entrySubcommand === 'antigravity-runner') await import('./antigravity-runner.js');
   else if (__entrySubcommand === 'onlyloops-runner') await import('./onlyloops-runner.js');
+  else if (__entrySubcommand === 'linbo-runner') await import('./linbo-runner.js');
+  else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
   else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
   else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
@@ -25627,6 +25740,9 @@ if (__entrySubcommand) {
   }
   else if (__entrySubcommand === 'bytedcli-exec-runner') {
     process.exit(await (await import('./cli/bytedcli-exec.js')).runBytedcliExecEntry(process.argv.slice(3)));
+  }
+  else if (__entrySubcommand === 'bytedcli-audit-runner') {
+    process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
   }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
@@ -26781,6 +26897,9 @@ if (managedOriginVerdict?.noTransport) {
   process.exit(2);
 }
 
+if(command!=='bytedcli-config'&&!isolatedCliProcess()&&!isSessionScopedCliProcess()) {
+  (await import('./core/bytedcli-registry-host-context.js')).useExistingBytedcliConfiguration();
+}
 switch (command) {
   case 'managed-directories': {
     const { managedDirectoriesCommand } = await import('./cli/managed-directories.js');
@@ -26884,9 +27003,10 @@ switch (command) {
       break;
     }
     try {
-      const { ipcPort, sessionId } = resolveBotmuxAncestorContext();
+      const { ipcPort, fallbackIpcPort, sessionId } = resolveBotmuxAncestorContext();
       const actor = await resolveCurrentActor({
         ipcPort,
+        fallbackIpcPort,
         sessionId,
       });
       process.stdout.write(`${JSON.stringify(actor)}\n`);
@@ -26998,6 +27118,16 @@ switch (command) {
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
   case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
   case 'logs':    await cmdLogs(); break;
+  case 'bytedcli-audit': {
+    const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');
+    process.exitCode = runBytedcliAuditCommand(process.argv.slice(3));
+    break;
+  }
+  case 'bytedcli-config': {
+    if(isolatedCliProcess()||isSessionScopedCliProcess())throw new Error('bytedcli-config is available only from a trusted host shell');
+    const {runBytedcliConfigCommand}=await import('./cli/bytedcli-config.js');
+    process.exitCode=runBytedcliConfigCommand(process.argv.slice(3));break;
+  }
   case 'status':  await cmdStatus(); break;
   case 'config-cas': {
     try {
@@ -27044,6 +27174,18 @@ switch (command) {
       });
     } catch (error) {
       console.error(`botmux wiki: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 2;
+    }
+    break;
+  }
+  case 'trace': {
+    try {
+      const { runTraceCommand } = await import('./cli/trace-command.js');
+      process.exitCode = await runTraceCommand(process.argv.slice(3), {
+        isBlockedInSession: isolatedCliProcess() || isSessionScopedCliProcess(),
+      });
+    } catch (error) {
+      console.error(`botmux trace: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 2;
     }
     break;
@@ -27185,6 +27327,7 @@ switch (command) {
   case 'rm':      await cmdDelete(); break;
   case 'resume':  await cmdResume(); break;
   case 'suspend': await cmdSuspend(); break;
+  case 'protected-topic': await cmdProtectedTopic(process.argv.slice(3)); break;
   case 'maintenance': await cmdMaintenance(process.argv.slice(3)); break;
   case 'slash':   await cmdSlash(); break;
   case 'cd': {
