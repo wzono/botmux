@@ -10,6 +10,7 @@ import { parseAgentAliases, type AgentAlias } from './core/agent-template-select
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -1394,6 +1395,38 @@ export interface OncallChat {
 }
 
 /**
+ * Canonicalize raw `oncallChats` from bots.json / a committed RMW snapshot to
+ * the in-memory {@link OncallChat} shape: drop entries that are not objects
+ * with string `chatId`/`workingDir` and keep only those two fields (strips
+ * legacy extra keys). This is the single normalization boundary shared by
+ * `loadBotConfigs`, the mtime disk refresh, and post-commit memory publish, so
+ * a raw committed snapshot can never bypass loader filtering (#5885 review).
+ */
+export function normalizeOncallChats(raw: unknown): OncallChat[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OncallChat[] = [];
+  for (const c of raw) {
+    if (c && typeof c === 'object'
+      && typeof (c as { chatId?: unknown }).chatId === 'string'
+      && typeof (c as { workingDir?: unknown }).workingDir === 'string') {
+      out.push({ chatId: (c as { chatId: string }).chatId, workingDir: (c as { workingDir: string }).workingDir });
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonicalize the auto-bind tombstone list to strings only. Mirrors the
+ * `loadBotConfigs` filter; a missing/non-array field normalizes to `[]` so a
+ * post-commit publish always represents the authoritative empty list instead
+ * of skipping the in-memory update (#5885 review).
+ */
+export function normalizeAutoboundChats(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is string => typeof x === 'string');
+}
+
+/**
  * Per-bot default for new group chats:
  *   - `enabled`     — when true, group chats first observed after `since` are
  *                     auto-bound to oncall on their first new-topic.
@@ -2155,6 +2188,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** LEGACY: extra read-deny paths — auto-migrated into sandboxPaths.deny. */
   readDenyExtraPaths?: string[];
   backendType?: BackendType;
+  /**
+   * Transient migration origin: set in memory when a bots.json/config entry still
+   * spells the retired `pty` backend (which normalizes to `hc`). Never written
+   * back to bots.json. Lets the spawn path preserve the legacy OSC-CLI → tmux
+   * preference after the spelling has been normalized away.
+   */
+  backendTypeMigratedFrom?: 'pty';
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
   /**
@@ -2805,12 +2845,12 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   followUpReply?: boolean;
   /**
-   * Opt-in (default off): when the AI watches a long-running background task
-   * (CI, builds, logs), keep intermediate waiting updates inside the
-   * thinking/progress fold instead of posting new chat messages; the initial
-   * reply, user-actionable questions, and the final report when the task
-   * finishes/fails/times out are still sent normally. Persisted only when
-   * true; pushed live to running workers via `set_fold_background_updates`.
+   * Default ON: when the AI watches a long-running background task (CI, builds,
+   * logs), keep intermediate waiting updates inside the thinking/progress fold
+   * instead of posting new chat messages; the initial reply, user-actionable
+   * questions, and the final report when the task finishes/fails/times out are
+   * still sent normally. Only explicit false is persisted; true/absent both mean
+   * enabled. Changes are pushed live via `set_fold_background_updates`.
    */
   foldBackgroundUpdates?: boolean;
   /**
@@ -4017,16 +4057,8 @@ function refreshRegisteredOncallChatsFromDisk(): void {
     const chats = new Map<string, OncallChat>();
     for (const entry of raw) {
       if (!entry || typeof entry.larkAppId !== 'string') continue;
-      const botChats: OncallChat[] = [];
-      if (Array.isArray(entry.oncallChats)) {
-        for (const chat of entry.oncallChats) {
-          if (chat && typeof chat.chatId === 'string' && typeof chat.workingDir === 'string') {
-            const normalized = { chatId: chat.chatId, workingDir: chat.workingDir };
-            botChats.push(normalized);
-            chats.set(normalized.chatId, normalized);
-          }
-        }
-      }
+      const botChats = normalizeOncallChats(entry.oncallChats);
+      for (const chat of botChats) chats.set(chat.chatId, chat);
       byAppId.set(entry.larkAppId, botChats);
     }
 
@@ -4509,11 +4541,15 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
   // configuration and passes the choice here); anything else fails instead of
   // falling back. The choice is limited to this synthetic apiOnly Bot and never
   // changes fleet defaults.
-  const coreBackend = env.BOTMUX_CORE_BACKEND;
+  const coreBackendRaw = env.BOTMUX_CORE_BACKEND;
+  const coreBackend = normalizeBackendType(coreBackendRaw);
   if (coreBackend !== undefined && !(CORE_ONLY_BACKENDS as readonly string[]).includes(coreBackend)) {
     throw new Error(`Core-only BOTMUX_CORE_BACKEND must be a supported session backend, got: ${coreBackend}`);
   }
-  if (coreBackend) entry.backendType = coreBackend;
+  // Pass the RAW spelling into the parser: for the retired `pty` it normalizes
+  // to hc AND records backendTypeMigratedFrom so the OSC-CLI redirect survives.
+  // Assigning the already-normalized `hc` here would erase that origin.
+  if (coreBackendRaw) entry.backendType = coreBackendRaw;
   if (env.BOTMUX_CORE_MODEL) entry.model = env.BOTMUX_CORE_MODEL;
   if (env.BOTMUX_CORE_CODEX_AUTH_SYNC === 'isolated') entry.codexAuthSync = 'isolated';
   // Route through the normal parser so the synthesized entry gets identical
@@ -5208,12 +5244,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let oncallChats: OncallChat[] | undefined;
     if (Array.isArray(entry.oncallChats)) {
-      oncallChats = entry.oncallChats
-        .filter((c: any) => c && typeof c.chatId === 'string' && typeof c.workingDir === 'string')
-        .map((c: any) => ({
-          chatId: c.chatId,
-          workingDir: c.workingDir,
-        }));
+      oncallChats = normalizeOncallChats(entry.oncallChats);
     }
 
     let allowedChatGroups: string[] | undefined;
@@ -5258,8 +5289,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let defaultOncallAutoboundChats: string[] | undefined;
     if (Array.isArray(entry.defaultOncallAutoboundChats)) {
-      defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats
-        .filter((x: any): x is string => typeof x === 'string');
+      defaultOncallAutoboundChats = normalizeAutoboundChats(entry.defaultOncallAutoboundChats);
     }
 
     // Shared normalizer (with substitute-mode-store): keeps a disabled config's
@@ -5535,7 +5565,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const normalizedQuotaFallbackChain = normalizeQuotaFallbackChainConfig(entry.quotaFallbackChain, {
       cliId: entryCliId,
       model,
-      backendType: typeof entry.backendType === 'string' ? entry.backendType : undefined,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5846,7 +5877,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(entry.sandboxNetworkPolicy !== undefined ? { sandboxNetworkPolicy: parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy) } : {}),
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
-      backendType: entry.backendType,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
@@ -6082,7 +6114,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
-      foldBackgroundUpdates: entry.foldBackgroundUpdates === true || undefined,
+      foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).

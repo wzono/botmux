@@ -1,8 +1,7 @@
 import { parseByteRange } from './core/decision-board/files.js';
 import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
-import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
-import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
+import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
@@ -200,6 +199,7 @@ import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.j
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
 import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
+import { localSessionHistoryAllowed, localHistoryResponsePermitted } from './dashboard/session-history-local.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -279,7 +279,7 @@ import {
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
@@ -315,7 +315,13 @@ import type { WorkspaceMetadata } from './core/workspace-metadata.js';
 import { deleteWhiteboard, listWhiteboards, readWhiteboard, whiteboardEnabled } from './services/whiteboard-store.js';
 import { isLocalDevInstall, botmuxVersionAt, diskVersionAt, botmuxCliEntryAt, botmuxInstallRoot, bakedBinaryVersion } from './utils/install-info.js';
 import { formatRunningDaemonsRestartSummary } from './utils/daemon-version-display.js';
-import { checkNode, detectBotmuxInstalls, resolveCurrentVersion, resolveCurrentVersionAt } from './utils/install-diagnostics.js';
+import {
+  checkNode,
+  detectBotmuxInstalls,
+  resolveCurrentVersion,
+  resolveCurrentVersionAt,
+  invalidateResolveCurrentVersionCache,
+} from './utils/install-diagnostics.js';
 import {
   fetchLatestVersion,
   fetchReleaseLatestVersion,
@@ -755,7 +761,6 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
-const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -2617,9 +2622,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
-  const remoteAccess = global.remoteAccess === true;
-  // Use the same config snapshot for both switches: an environment override in
-  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  // 展示值与所有链接派生点同源：已绑定且未显式 false 才为 true（缺省随绑定默认开）。
+  // 同一个布尔再传给 OAuth 回调派生，保证设置开关、回调基址与实际链接口径一致。
+  const remoteAccess = isRemoteAccessEnabled();
   const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const botSnapshot = settingsBotSnapshot();
@@ -3206,6 +3211,9 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
     throw e;
   }
   const after = gitHeadSha(dir);
+  // The update rewrites HEAD/refs in this same process; drop the cached
+  // describe result for this checkout before reading the post-update version.
+  invalidateResolveCurrentVersionCache(dir);
   const newVersion = resolveCurrentVersionAt(dir);
   return { dir, changed: before === '' || after === '' ? true : before !== after, oldVersion, newVersion, head: after, backupRef };
 }
@@ -5128,7 +5136,6 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -5552,12 +5559,6 @@ const server = createServer(async (req, res) => {
           localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
-    // Private platform diagnostics have a JSON 403 gate even when the generic
-    // Dashboard would redirect/401 a public or Workbench-only viewer.
-    if (url.pathname.startsWith('/api/dingtalk/')
-      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
-      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
-    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -5842,25 +5843,6 @@ const server = createServer(async (req, res) => {
       });
       if (handled) return;
     }
-    if (url.pathname.startsWith('/api/dingtalk/')) {
-      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
-      const csrfValid = req.method === 'GET'
-        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
-      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
-      await dingtalk.handleConnectionsApi(req, res, url, {
-        hostAdmin, csrfValid,
-        readBody: async () => {
-          try { return await readJsonBody(req, 64 * 1024); }
-          catch (error) {
-            throw new DingtalkDashboardError(
-              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
-              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
-            );
-          }
-        },
-      });
-      return;
-    }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
       if (hostAdmin && req.method !== 'GET' && !enforceControlCsrf(req, res, requestIdentity!)) return;
@@ -6100,7 +6082,10 @@ const server = createServer(async (req, res) => {
       ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6148,7 +6133,10 @@ const server = createServer(async (req, res) => {
         : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6248,13 +6236,16 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
-      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
+      // Migration presence is host-admin-only, just like the retired private
+      // provider roster. The detector lists/lstats only; it never opens config
+      // text or secrets. `unknown` must not turn a damaged old host into Lark.
+      const dingtalkLegacyMigration = hostAdmin ? detectLegacyDingtalkConfig() : 'absent';
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
-        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
+        ...(dingtalkLegacyMigration !== 'absent' ? { dingtalkLegacyMigration } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
@@ -8530,11 +8521,20 @@ const server = createServer(async (req, res) => {
     // 会话历史（飞书消息实时拉取）。不在公开读白名单 → 只读访客 401。
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history$/))) {
       const sid = decodeURIComponent(m[1]);
+      if (!localSessionHistoryAllowed(aggregator.getSession(sid)?.chatId as string | undefined, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history${url.search ?? ''}`, { method: 'GET' });
+      const historyBody = await upstream.text();
+      // A stale/missing aggregate row must not let the Feishu-history capability
+      // widen into native local transcripts after the owning daemon resolves it.
+      if (!localHistoryResponsePermitted(historyBody, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
-      res.end(await upstream.text());
+      res.end(historyBody);
       return;
     }
 

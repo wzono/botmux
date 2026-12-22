@@ -233,7 +233,7 @@ import { messageMentionsBot, parseApiMessage, extractResources } from '../im/lar
 import { updateSessionTitle } from './session-title.js';
 import { markProjectImportPending, noteProjectAssociationChanged } from './project-session-association-events.js';
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
-import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
+import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage } from './session-mutation-guard.js';
 import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
 import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
@@ -245,7 +245,7 @@ import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflig
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
-import { isSharedAdoptSession } from './shared-adopt.js';
+import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import {
   configuredRuntimeDisplayName,
   sessionConfiguredRuntimeDisplayName,
@@ -4946,7 +4946,7 @@ export async function handleCommand(
 
       case '/restart': {
         if (ds) {
-          if (isSharedAdoptSession(ds)) {
+          if (blocksAdoptRestart(ds)) {
             await sessionReply(rootId, t('card.action.adopt_no_restart', undefined, loc));
             break;
           }
@@ -4975,7 +4975,7 @@ export async function handleCommand(
           if (hasNonActivationSessionMutationOwnership(ds)) {
             await sessionReply(
               rootId,
-              '当前 Codex App 仍有未结算消息，暂不能重启；请等待本轮完成或关闭会话。',
+              restartBlockedMessage(ds),
             );
             break;
           }

@@ -200,7 +200,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterRecipients', configKey: 'replyFooterRecipients', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚收件人及其 @ 通知 on|off（默认 on）；总开关关闭时保留各信息块配置' },
-  { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话 ID 前 8 位 on|off（默认 off）' },
+  { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话名，没有会话名时显示会话 ID 前 8 位 on|off（默认 off）' },
   { key: 'replyFooterVoice', configKey: 'replyFooterVoice', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚语音总结按钮 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterCompact', configKey: 'replyFooterCompact', kind: 'boolean', effect: 'immediate', clearable: false, hint: '精简回复页脚 on|off（默认 off）：缩短品牌与耗时、保留 @ 提醒，省去常规完成状态；开启耗时显示后仅等待超过 5 秒才显示等待时间' },
   { key: 'usageDisplay', configKey: 'usageDisplay', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['streaming', 'footer', 'off'], hint: '用量显示位置:streaming=流式卡正文(默认)｜footer=回复卡页脚｜off=不显示' },
@@ -241,7 +241,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'writableTerminalLinkInCard', configKey: 'writableTerminalLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '卡片内嵌可写终端链接 on|off' },
   { key: 'goalStatusCard', configKey: 'goalStatusCard', kind: 'boolean', effect: 'next-session', clearable: false, hint: '目标状态卡 on|off（默认 off）：Codex / TRAE 设定原生目标时，在会话里发一张状态卡并原地更新进行中、完成等状态和 CLI 累计时长；新会话或会话重启后开始读取目标，关闭后已有的卡立即停止更新' },
   { key: 'followUpReply', configKey: 'followUpReply', kind: 'boolean', effect: 'mixed', clearable: false, hint: '执行中途的即时回复 on|off（默认 off）：CLI 把执行中途收到的飞书消息并入当前一轮时（Claude Code adopt 会话、Codex 同轮转向），模型一答完就引用那条消息回复，不用等整轮结束；Codex 与 Antigravity 每轮执行中途说的进展（说完接着干活的那几句）也会回复到对应消息下。关闭立即停止普通中途播报与在途重试；Antigravity 后台任务/子代理的等待汇报不受此开关影响，仍自动送达。开启后 Antigravity 与 Claude Code adopt 会话立即生效，Codex 需新会话或会话重启' },
-  { key: 'foldBackgroundUpdates', configKey: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate', clearable: false, hint: '折叠后台任务的等待进展 on|off（默认 off）：AI 帮你在后台盯着 CI、构建、日志等长任务时，等待期间的中间进展收进思考/进度折叠区，不再刷屏发新消息；开头的回复、需人工介入的提问以及任务完成/失败/超时后的最终汇报照常发送；立即生效' },
+  { key: 'foldBackgroundUpdates', configKey: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '折叠后台任务的等待进展 on|off（默认 on）：AI 帮你在后台盯着 CI、构建、日志等长任务时，等待期间的中间进展收进思考/进度折叠区，不再刷屏发新消息；开头的回复、原生提问卡片或带 BOTMUX_NEEDS_INPUT 尾部信号的求助、以及任务完成/失败/超时后的最终汇报照常发送；普通自然语言问句不会被猜测为求助信号；立即生效' },
   { key: 'privateCard', configKey: 'privateCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/card 发 owner-only 私有快照 on|off' },
   { key: 'replyCardActions', configKey: 'replyCardActions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡右下角操作菜单（打开终端/切换模型/关闭会话）on|off，默认关闭' },
   { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「下一步」按钮 on|off（默认 on）：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示；显式 off 会持久化，on 恢复默认' },
@@ -316,7 +316,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'larkToolBinding', configKey: 'larkToolBinding', kind: 'boolean', defaultOn: true, effect: 'next-session', clearable: true, hint: 'lark-cli 绑定当前机器人应用身份 on|off（默认 on）：会话内 lark-cli 默认使用当前 bot 凭证并允许 --profile 切换宿主 profile；设为 off 则完全不注入当前 bot 凭据；需 /restart 重启或新建会话生效' },
   { key: 'larkBotDocumentDelivery', configKey: 'larkBotDocumentDelivery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 创建文档并转交发起人 on|off（默认 off）：仅混合模式、未勾选飞书用户身份且应用绑定开启时生效。无真人发起人时转交机器 lark-cli 登录用户，Bot 保留编辑权限；切换模式保留休眠选择；unset 关闭' },
   { key: 'autoAvoidApproval', configKey: 'autoAvoidApproval', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '飞书开放平台卡审批自动避开 on|off（默认 on）：仅在提交版本前审批预判会命中企业管理员人工审批时介入，草稿态自动二分跳过需审权限并提示手动申请链接；免审账号零改动；off 则直接按原清单提交审批' },
-  { key: 'backendType', configKey: 'backendType', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc', 'riff', 'mojo', 'remote-runner'], hint: '会话后端类型：pty=本地 PTY 子进程（默认）｜tmux=tmux 会话｜herdr=herdr 终端复用｜zellij=zellij 多路复用｜zmx=ZMX >=0.7.0 纯文本持久会话（无 Web TUI）｜hc=herdr-core 持久会话（显式选用，需 herdr-core >=0.1.19，支持 Linux 和 macOS，botmux 不自动安装）｜riff=远程 riff agent 服务｜mojo=远程 mojo agent（headless mojo CLI）｜remote-runner=外置 provider；选 riff 时需配置 riff 字段，mojo/remoteRunner 字段可选；unset 回 pty' },
+  { key: 'backendType', configKey: 'backendType', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['tmux', 'hc', 'herdr', 'zellij', 'zmx', 'riff', 'mojo', 'remote-runner'], hint: '会话后端类型：tmux=tmux 持久会话（默认，不可用时自动兜底 hc）｜hc=集成的 herdr-core 持久会话（自动释放内嵌版本或下载固定版本）｜herdr=herdr 终端复用｜zellij=zellij 多路复用｜zmx=ZMX >=0.7.0 纯文本持久会话（无 Web TUI）｜riff=远程 riff agent 服务｜mojo=远程 mojo agent（headless mojo CLI）｜remote-runner=外置 provider；选 riff 时需配置 riff 字段，mojo/remoteRunner 字段可选；unset 回全局默认' },
   { key: 'hcHerdrTabs', configKey: 'hcHerdrTabs', kind: 'boolean', effect: 'next-session', clearable: true, hint: '自动为此 bot 的 hc 会话创建 Herdr 标签页 on|off（默认 off），从下次启动或重新接入 worker 起生效' },
   { key: 'herdrIdlePollMaxMs', configKey: 'herdrIdlePollMaxMs', kind: 'number', effect: 'next-session', clearable: true, min: MIN_HERDR_IDLE_POLL_MAX_MS, max: MAX_HERDR_IDLE_POLL_MAX_MS, hint: 'herdr 后端空闲会话读屏退避上限（毫秒，500–120000，默认 5000）；画面不变时轮询间隔逐步翻倍到此上限，新消息、输入或状态变化立即回到 500ms；会话多时可调大（如 30000）以减少 herdr 子进程；从下次启动或重新接入 worker 起生效；unset 回默认' },
   { key: 'riff', configKey: 'riff', kind: 'json', effect: 'next-session', clearable: true, hint: 'riff 后端配置 JSON（baseUrl/agent/model/jwt 等），仅 backendType=riff 时生效；多用户共享主机上，用 jwtHome 指向该 bot 归属用户的 home（绝对路径）以读到他自己的 ByteCloud 登录态；unset 清除' },
@@ -779,7 +779,7 @@ async function applyConfigFieldInternal(
       value = parseSandboxNetworkPolicy(value);
       // Judge the backend new sessions launch on: the override, else the
       // daemon default (tmux unless BACKEND_TYPE says otherwise), CLI-paired.
-      const backendType = resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'pty';
+      const backendType = resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'tmux';
       const reason = networkPolicySupportError({ platform: process.platform, backendType, sandbox: bot.config.sandbox, policy: value });
       if (reason) return { ok: false, reason };
     } catch (error) { return { ok: false, reason: (error as Error).message }; }
@@ -1348,7 +1348,7 @@ async function applyConfigFieldInternal(
   // Keep workers on the same live value as the daemon's absorbed_reply gate.
   if (spec.configKey === 'followUpReply') notifyFollowUpReplyChanged(larkAppId, bot.config.followUpReply === true);
   if (spec.configKey === 'foldBackgroundUpdates') {
-    notifyFoldBackgroundUpdatesChanged(larkAppId, bot.config.foldBackgroundUpdates === true);
+    notifyFoldBackgroundUpdatesChanged(larkAppId, bot.config.foldBackgroundUpdates !== false);
   }
   if (spec.configKey === 'streamingCardAutoTitle') {
     notifyStreamingCardAutoTitleChanged(larkAppId, bot.config.streamingCardAutoTitle === true);
@@ -2065,7 +2065,7 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
       // backendType is not written (the common config), and a non-remote CLI
       // resolved onto a remote backend reconciles to the daemon default / pty.
       // Pass cfg.mojo so a provably-remote mojo session is exempt too.
-      const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'pty';
+      const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'tmux';
       const localApplies = localSandboxApplies(backendType, cfg.mojo);
       // The worker's spawn gate, exactly: even a LOCAL backend may refuse a file
       // sandbox (herdr / zellij / zmx / orca; local mojo without a remote

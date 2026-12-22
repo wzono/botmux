@@ -1,10 +1,13 @@
+import { isNativeTopicId } from '../../core/native-topic-id.js';
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
+import { guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply } from './reply-footer-home.js';
+import { noteLarkDeliveryTarget } from './delivery-target.js';
 import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join } from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
+import { finished, pipeline } from 'node:stream/promises';
 import type { Client } from '@larksuiteoapi/node-sdk';
 import { createDetachedLarkClient, getBotClient, getBotUploadClient, getAllBots, getBot, formatLarkError, LarkTransportDisabledError, type BotConfig } from '../../bot-registry.js';
 import { loadBotConfigs, LARK_REQUEST_TIMEOUT_MS } from '../../bot-registry.js';
@@ -705,9 +708,10 @@ export async function sendMessage(
   msgType: string = 'text',
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions,
+  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
+  content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -770,6 +774,11 @@ export async function sendMessage(
         content: sendProviderContent,
       },
     });
+    if (verdict.accept) {
+      noteLarkDeliveryTarget(larkAppId, messageId, {
+        mode: 'plain', chatId: typeof res.data?.chat_id === 'string' ? res.data.chat_id : chatId,
+      });
+    }
     // Only write the interactive card snapshot when the delivery is safe and the
     // resolved content is authoritative; an ambiguous replay must not overwrite
     // the original message's snapshot with the unsent retry card.
@@ -780,6 +789,7 @@ export async function sendMessage(
       larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
       sendRootId, wireUuid, 'send', explicitUuid, verdict,
     );
+    noteReplyFooterHomeMessage(chatId, messageId);
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -791,6 +801,12 @@ export async function sendMessage(
         uuid,
         content,
       });
+    // Only expose the native topic of a confirmed root in this chat.
+    if (options?.onRootTopic && verdict.accept && res.data?.chat_id === chatId
+      && !res.data.parent_id && (!sendRootId || sendRootId === messageId)
+      && isNativeTopicId(res.data.thread_id)) {
+      options.onRootTopic(res.data.thread_id);
+    }
     return messageId;
   }, { singleAttempt: options?.singleAttempt });
 }
@@ -813,6 +829,7 @@ export async function replyMessage(
   options?: OutboundMessageOptions & { onAttemptStart?: () => void },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
+  content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -960,6 +977,13 @@ export async function replyMessage(
         content: replyProviderContent,
       },
     });
+    if (replyVerdict.accept) {
+      const actualChatId = typeof res.data?.chat_id === 'string' ? res.data.chat_id
+        : typeof replyChatId === 'string' ? replyChatId : undefined;
+      noteLarkDeliveryTarget(larkAppId, replyId, replyInThread
+        ? { mode: 'thread', rootMessageId: replyRootId ?? messageId, ...(actualChatId ? { chatId: actualChatId } : {}) }
+        : { mode: 'quote', rootMessageId: effectiveTargetId, ...(actualChatId ? { chatId: actualChatId } : {}) });
+    }
     if (msgType === 'interactive' && replyVerdict.accept && replyVerdict.writeCard) {
       recordCardSnapshot(replyId, replyVerdict.content, {
         larkAppId,
@@ -982,6 +1006,8 @@ export async function replyMessage(
       explicitUuid,
       replyVerdict,
     );
+    noteReplyFooterHomeReply(effectiveTargetId, replyId, typeof res.data?.chat_id === 'string' ? res.data.chat_id : undefined);
+    if (effectiveTargetId !== messageId) noteReplyFooterHomeReply(messageId, replyId);
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -1422,6 +1448,7 @@ export async function sendUserMessageReceipt(
   options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
+  content = guardReplyFooterSessionName({ userOpenId: openId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -2455,6 +2482,7 @@ export async function updateMessage(
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
+  cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
@@ -2793,11 +2821,14 @@ export async function getMessageDetail(
 /** Parse the sender union_id from an IM message fetched with
  * `user_id_type=union_id`. Kept pure so malformed provider responses can be
  * tested without mocking the Lark SDK. */
-export function messageSenderUnionIdFromDetail(detail: unknown): string | null {
-  const item = (detail as { items?: unknown[] } | null)?.items?.[0] as {
+export function messageSenderUnionIdFromDetail(detail: unknown, messageId: string): string | null {
+  const items = (detail as { items?: Array<{
+    message_id?: unknown;
     sender?: { sender_type?: unknown; id_type?: unknown; id?: unknown };
-  } | undefined;
-  const sender = item?.sender;
+  }> } | null)?.items;
+  if (!Array.isArray(items)) return null;
+  // 合并转发可能同时返回子消息，只有请求的那条消息能证明发送者身份。
+  const sender = items.find(item => item?.message_id === messageId)?.sender;
   const unionId = typeof sender?.id === 'string' ? sender.id.trim() : '';
   if (sender?.sender_type !== 'user'
     || sender.id_type !== 'union_id'
@@ -2822,7 +2853,7 @@ export async function resolveMessageSenderUnionId(
       with_sender_name: 'false',
     }, { timeoutMs: 2_000 });
     if (res?.code !== 0) return null;
-    return messageSenderUnionIdFromDetail(res.data);
+    return messageSenderUnionIdFromDetail(res.data, messageId);
   } catch (err) {
     logger.debug(
       `[union_id] message sender resolve failed for ${messageId.substring(0, 12)}: `
@@ -3172,42 +3203,91 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
     if (!stream || (typeof stream.pipe !== 'function' && typeof stream[Symbol.asyncIterator] !== 'function')) {
       throw new Error('Resource download did not return a readable stream');
     }
-    // Normalize a legacy pipe-only readable (v1 stream, no async iterator) into
-    // a modern Readable before iteration. pipeline() consumed both shapes; keep
-    // that compatibility. wrap() only adapts the stream — it never touches `fd`,
-    // whose sole owner stays writeViaRename.
-    const iterable: AsyncIterable<unknown> = typeof stream[Symbol.asyncIterator] === 'function'
-      ? stream
-      : new Readable().wrap(stream);
     // Drain the stream onto the pinned descriptor with raw callback writes.
     // Do not hand `fd` to a WriteStream: pipeline() destroys it on error and
     // closes the descriptor despite autoClose:false, which would double-close
     // (and potentially close a recycled fd belonging to another operation).
+    let legacySink: Writable | undefined;
     const cancel = () => {
       try { stream.destroy?.(); } catch { /* The caller's signal already records cancellation. */ }
+      if (legacySink && !legacySink.destroyed) {
+        const reason = signal?.reason;
+        legacySink.destroy(reason instanceof Error
+          ? reason
+          : Object.assign(new Error('Resource download aborted'), { name: 'AbortError' }));
+      }
     };
     signal?.addEventListener('abort', cancel, { once: true });
     let position = 0;
     try {
       signal?.throwIfAborted();
-      for await (const chunk of iterable) {
-        signal?.throwIfAborted();
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
-        if (maxBytes !== undefined && position + buffer.length > maxBytes) {
-          throw new ResourceTooLargeError(maxBytes, position + buffer.length);
+      if (typeof stream[Symbol.asyncIterator] === 'function') {
+        for await (const chunk of stream) {
+          signal?.throwIfAborted();
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+          if (maxBytes !== undefined && position + buffer.length > maxBytes) {
+            throw new ResourceTooLargeError(maxBytes, position + buffer.length);
+          }
+          await fdWriteAll(fd, buffer, position);
+          position += buffer.length;
         }
-        await fdWriteAll(fd, buffer, position);
-        position += buffer.length;
+      } else {
+        // Readable.wrap() needs a legacy stream's read() protocol; a pipe-only
+        // EventEmitter has no such method and otherwise hangs forever. Consume
+        // its pipe directly with a backpressured Writable over the SAME fd.
+        // finished() leaves source cancellation to the guarded catch below:
+        // pipeline() would destroy the source first and could mask write errors.
+        let activeWrite: Promise<void> | undefined;
+        const sink = new Writable({
+          write(chunk: Buffer | Uint8Array | string, _encoding, callback) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+            if (maxBytes !== undefined && position + buffer.length > maxBytes) {
+              callback(new ResourceTooLargeError(maxBytes, position + buffer.length));
+              return;
+            }
+            activeWrite = fdWriteAll(fd, buffer, position);
+            activeWrite.then(() => {
+              position += buffer.length;
+              callback();
+            }, callback);
+          },
+        });
+        legacySink = sink;
+        const onSourceError = (error: Error) => sink.destroy(error);
+        const onPrematureClose = () => {
+          if (sink.writableEnded || sink.destroyed) return;
+          sink.destroy(Object.assign(new Error('Resource download stream closed before end'), {
+            code: 'ERR_STREAM_PREMATURE_CLOSE',
+          }));
+        };
+        stream.once('error', onSourceError);
+        stream.once('close', onPrematureClose);
+        stream.once('aborted', onPrematureClose);
+        try {
+          stream.pipe(sink);
+          await finished(sink);
+        } catch (error) {
+          // finished() may reject as soon as the source fails, while fdWriteAll
+          // still owns an in-flight partial write. Do not let writeViaRename
+          // close/reuse that numeric fd until the write has actually settled.
+          if (activeWrite) await activeWrite.catch(() => undefined);
+          throw error;
+        } finally {
+          stream.removeListener('error', onSourceError);
+          stream.removeListener('close', onPrematureClose);
+          stream.removeListener('aborted', onPrematureClose);
+          legacySink = undefined;
+        }
       }
       signal?.throwIfAborted();
     } catch (error) {
-      // Abrupt for-await tears down the wrap ADAPTER, but Readable.wrap() never
-      // propagates that back to a pipe-only SOURCE (verified on Node/Bun): the
-      // underlying network stream keeps emitting and holds its listeners. Cancel
-      // it explicitly, mirroring pipeline()'s destroy-on-error. No error arg: the
-      // download already rejects with the original reason, and a sourced 'error'
-      // event without a listener could itself crash the process. Idempotent for
-      // modern streams, whose iterator return already destroyed them.
+      // Abrupt iteration or a legacy sink failure does not reliably cancel a
+      // pipe-only SOURCE: its network stream may keep emitting and holding
+      // listeners. Cancel it explicitly, mirroring pipeline()'s destroy-on-error.
+      // No error arg: the download already rejects with the original reason, and
+      // a sourced 'error' event without a listener could itself crash the process.
+      // This is idempotent for modern streams, whose iterator return already
+      // destroyed them.
       //
       // Teardown must run inside its own guard: a throwing destroy() (e.g. an
       // already-closed socket) would otherwise replace the real download error,

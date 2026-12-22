@@ -27,13 +27,14 @@
 // --timings-output records per-file JUnit time plus its share of batch startup,
 // preserving total wall time and the existing merge schema.
 //
-// A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` /
-// `vi.resetModules`, the `importOriginal` / `importActual` mock-factory callbacks,
-// and `vi.hoisted` are module-registry or transform semantics, not missing
-// functions. `test/bun-test-shim.ts` deliberately does NOT fake them — a fake
-// would report success while silently not mocking (or, for `hoisted`, run the
-// factory too late), which is worse than the current red. Those files keep running
-// under vitest until they are rewritten to use dependency injection.
+// A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` still
+// re-point the module registry mid-file, and Vitest's globalSetup `inject`
+// channel is unavailable. Bun 1.5 covers hoisted vi.mock/jest.mock, vi.hoisted,
+// vi.resetModules, importOriginal/importActual and per-file mock isolation.
+// `test/bun-test-shim.ts` deliberately does NOT fake the remaining registry
+// APIs — a fake would report success while silently not mocking, which is worse
+// than the current red. Those files keep running under vitest until Bun supports
+// them or they are rewritten to use dependency injection.
 //
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
@@ -429,7 +430,7 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // (~7.3x) — cross-file cold-start contention, not a wrong/absent signal.
   // Keep the 15s deadline intact and remove sibling overlap instead.
   'test/worker-pi-cot.integration.test.ts',
-  // TraeX auto-model suites spawn a real Worker + node-pty + fake TraeX CLI +
+  // TraeX auto-model suites spawn a real Worker + terminal backend + fake TraeX CLI +
   // app-server RPC tree per case and share one heavy fixture helper. Under the
   // self-hosted pool's 30/30 slot saturation their cold-start herds stretch
   // the attribution/readiness windows; each file passes alone and the victim
@@ -454,7 +455,7 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // preferred-model relaunch; both go green on a single-job rerun.
   'test/traex-auto-model-capacity-policy.integration.test.ts',
   'test/traex-auto-model-capacity-recovery.integration.test.ts',
-  // traex-terminal-pty-desync.repro spawns the same real Worker + node-pty +
+  // traex-terminal-pty-desync.repro spawns the same real Worker + terminal backend +
   // fake TraeX tree with several long restart/reselect cases (~98s measured)
   // and tight 12s IPC-delivery barriers. On PR #5560 head c66bfaf its parallel
   // shard failed twice under the 30/30 self-hosted saturation with migrating
@@ -485,6 +486,17 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // while the same file passes 4/4 serially on the merged tree. Same sibling
   // process-tree starvation as worker-dsh-turn; pin to the serial tail.
   'test/worker-agy-acp.integration.test.ts',
+  // worker-doubao-acp spawns a real Worker + node-pty + doubao ACP runner +
+  // fake ACP peer per case; the first PTY case streams ~14KB of multibyte text
+  // through the PTY and its condition wait is a wall budget that the shard
+  // cold-start herd starves. It fired at 20.4-20.6s on hosted run
+  // 50470767006 bun 3/12 (issue #5647) and recurred on run 50568594575 bun
+  // 3/12 (PR #5701 head d826699), while the same file passes 5/5 alone in
+  // ~16s. Same sibling process-tree starvation as worker-dsh-turn and
+  // worker-agy-acp; remove overlap with the serial tail instead of relying on
+  // the widened budget alone. The 45s budget stays as host-load margin and the
+  // early-exit guard keeps worker crashes failing fast.
+  'test/worker-doubao-acp.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))

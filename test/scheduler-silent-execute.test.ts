@@ -1807,8 +1807,8 @@ describe('executeScheduledTask — live-session injection', () => {
       const active = new Map<string, DaemonSession>();
       const existing = liveSession('idle');
       existing.session.cliId = 'claude-code';
-      existing.session.backendType = 'pty' as never;
-      existing.initConfig = { cliId: 'claude-code', backendType: 'pty' } as DaemonSession['initConfig'];
+      existing.session.backendType = 'tmux' as never;
+      existing.initConfig = { cliId: 'claude-code', backendType: 'tmux' } as DaemonSession['initConfig'];
       active.set(sessionKey(ROOT, APP), existing);
       getActiveSessionsRegistryMock.mockReturnValue(active);
 
@@ -1974,6 +1974,43 @@ describe('executeScheduledTask — live-session injection', () => {
     expect(options.resume).toBe(true);
     expect(options.turnId).toMatch(/^schedule:task0001:/);
     expect(existing.silentScheduledTurns?.has(options.turnId)).toBe(true);
+  });
+
+  it.each(['live', 'cold'] as const)('keeps recovery-card suppression across a silent %s continuation', async mode => {
+    const active = new Map<string, DaemonSession>();
+    const existing = liveSession('idle');
+    existing.suppressRecoveryCard = true;
+    if (mode === 'cold') {
+      existing.worker = null;
+      existing.workerPort = null;
+      existing.workerToken = null;
+      existing.session.suspendedColdResume = true;
+    }
+    active.set(sessionKey(ROOT, APP), existing);
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', silent: true }),
+      active,
+      refreshCliVersion,
+    );
+
+    expect(existing.suppressRecoveryCard).toBe(true);
+    expect(existing.silentScheduledTurns?.size).toBe(1);
+  });
+
+  it('clears recovery-card suppression for a loud scheduled continuation (control)', async () => {
+    const active = new Map<string, DaemonSession>();
+    const existing = liveSession('idle');
+    existing.suppressRecoveryCard = true;
+    active.set(sessionKey(ROOT, APP), existing);
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', silent: false }),
+      active,
+      refreshCliVersion,
+    );
+
+    expect(existing.suppressRecoveryCard).toBeUndefined();
   });
 
   it('falls back from a rejected live injection by re-forking the same registered session', async () => {

@@ -529,6 +529,109 @@ describe('new topics on the existing shared server', () => {
     });
   });
 
+  it('yields an old shared-client exit to the correlated operator restart', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-restart';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      expect(request?.startFailure).toBeUndefined();
+      worker.emit('message', { type: 'claude_exit', code: 17, signal: null });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(ds.worker).toBe(worker);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'close' });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('ignores a predecessor exit even after the newer restart episode has settled', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-restart';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      worker.emit('message', { type: 'cli_restart_begin', episode: 1 });
+      worker.emit('message', { type: 'restart_result', attemptId: request!.attemptId, status: 'succeeded' });
+      await vi.waitFor(() => expect(isSessionRestartInFlight(ds)).toBe(false));
+
+      worker.emit('message', { type: 'claude_exit', code: 17, signal: null, episode: 0 });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(ds.worker).toBe(worker);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'close' });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('still retires a shared client that exits in the current restart episode', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-restart';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      worker.emit('message', { type: 'cli_restart_begin', episode: 1 });
+      worker.emit('message', { type: 'restart_result', attemptId: request!.attemptId, status: 'succeeded' });
+      await vi.waitFor(() => expect(isSessionRestartInFlight(ds)).toBe(false));
+      worker.emit('message', { type: 'claude_exit', code: 17, signal: null, episode: 1 });
+      await vi.waitFor(() => expect(ds.worker).toBeNull());
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('keeps a native shared conversation change restartable after persisting its new identity', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-clear';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-after-clear' });
+    await vi.waitFor(() => expect(ds.session.cliSessionId).toBe('native-after-clear'));
+    expect(ds.initConfig?.cliSessionId).toBe('native-after-clear');
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      expect(request?.startFailure).toBeUndefined();
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'restart', attemptId: request!.attemptId, reason: 'operator',
+      }));
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('keeps restart fail-closed when a native identity cannot be persisted', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-clear';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
+      // Match the real store's failure semantics: the live row is restored to
+      // the durable old identity even though the worker already advanced.
+      ds.session.cliSessionId = 'native-before-clear';
+      throw new Error('native-id store busy');
+    });
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-after-clear' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(ds.session.cliSessionId).toBe('native-before-clear');
+    expect(ds.initConfig?.cliSessionId).toBe('native-before-clear');
+    expect(ds.nativeCliSessionIdPersistenceFailed).toBe('native-after-clear');
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      expect(request?.startFailure).toBeDefined();
+      expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'restart' }));
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
   it('retries an unacknowledged first attach and never replays defaults after a confirmed prompt', () => {
     const ds = setup();
     const pendingDefaults = { model: 'gpt-5.3-codex', reasoningEffort: 'high' } as const;
@@ -1370,7 +1473,9 @@ describe('worker start operation', () => {
       controller.controlResult(resumeId, 'confirmed');
       expect(store.read(controller.ref)?.lifecycle).toBe('active');
 
-      const second = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      // This case exercises daemon recovery/coordinator state, not the user entry
+      // point (which rejects traditional adoption before reaching the pool).
+      const second = requestSessionRestart(ds, { source: 'cli_crash', notify: vi.fn() })!;
       expect(second.joined).toBe(false);
       expect(second.attemptId).not.toBe(first.attemptId);
       expect(second.attemptId).not.toBe(resumeId);
@@ -5117,6 +5222,9 @@ describe('TraeX task continuation', () => {
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex', ...botOverrides }));
     const ds = makeDs();
+    if (botOverrides.backendType === 'pty') {
+      ds.session.backendType = 'hc';
+    }
     forkWorker(ds, 'original task', 'om_original');
     const worker = forkMock.mock.results.at(-1)!.value;
     ds.workerReady = true;
@@ -5772,7 +5880,7 @@ describe('TraeX task continuation', () => {
         && message?.turnId?.startsWith('bmx-continuation-'))).toHaveLength(0);
   });
 
-  it('does not replace a crashed PTY worker while awaiting user', async () => {
+  it('fails visibly when a crashed hc worker leaves its backend unverified while awaiting user', async () => {
     const { ds, worker } = startTraexLease({ backendType: 'pty' });
 
     worker.emit('exit', 9, null);
@@ -5780,10 +5888,10 @@ describe('TraeX task continuation', () => {
     await Promise.resolve();
 
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
-      status: 'awaiting_user',
+      status: 'failed',
       currentTurnId: 'om_original',
       continuationsStarted: 0,
-      lastErrorCode: 'cli_exit',
+      lastErrorCode: 'continuation_worker_exit_backend_unverified',
     });
     expect(forkMock).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(5_000);
@@ -5864,9 +5972,9 @@ describe('TraeX task continuation', () => {
     expect(firstWorkerContinuations).toHaveLength(1);
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
-      status: 'awaiting_user',
+      status: 'failed',
       continuationsStarted: 1,
-      lastErrorCode: 'cli_exit',
+      lastErrorCode: 'continuation_worker_exit_backend_unverified',
     });
   });
 
@@ -5895,6 +6003,7 @@ describe('TraeX task continuation', () => {
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex', backendType: 'pty' }));
     const ds = makeDs();
+    Object.assign(ds.session, { backendType: 'hc' });
     forkWorker(ds, 'first', 'om_first');
     const staleWorker = forkMock.mock.results.at(-1)!.value;
     forkWorker(ds, 'replacement', { resume: true, turnId: 'om_replacement' });
@@ -15316,15 +15425,21 @@ describe('folded-turn reply relay', () => {
     expect(inits.map(init => init?.followUpReply)).toEqual(Array(3).fill(followUpReply ? true : undefined));
   });
 
-  it.each([true, false])('hands foldBackgroundUpdates=%s to primary workers and omits it from adopt workers', foldBackgroundUpdates => {
+  it.each([undefined, true, false])('resolves foldBackgroundUpdates=%s for Claude Code and Codex primary workers and omits it from adopt workers', foldBackgroundUpdates => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ foldBackgroundUpdates }));
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir: () => REPO, getActiveCount: () => 1, closeSession: vi.fn() });
-    const fresh = makeDs(claudeSession);
-    expect(forkWorker(fresh, 'hello', false)).toBe(true);
+    const primarySessions = [
+      claudeSession,
+      { session: { ...makeDs().session, cliId: 'codex' } } as Partial<DaemonSession>,
+    ];
+    for (const session of primarySessions) {
+      const fresh = makeDs(session);
+      expect(forkWorker(fresh, 'hello', false)).toBe(true);
+      expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates === false ? undefined : true);
+    }
     const adoptedDs = makeDs({ adoptedFrom: { tmuxTarget: 'adopt-switch:0.0', originalCliPid: 23456, sessionId: 'adopted-native', cliId: 'claude-code', cwd: REPO } });
     forkMock.mockImplementationOnce(() => makeFakeWorker());
     expect(forkAdoptWorker(adoptedDs)).toBe('accepted');
-    expect(fresh.initConfig?.foldBackgroundUpdates).toBe(foldBackgroundUpdates ? true : undefined);
     expect(adoptedDs.initConfig?.foldBackgroundUpdates).toBeUndefined();
   });
 

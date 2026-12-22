@@ -69,7 +69,7 @@ import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
 import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend, type PromptHintFeatureOverrides } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
-import { usesLarkToolBinding } from './lark-tool-binding.js';
+import { usesLarkToolBinding, larkToolIdentityEnabled } from './lark-tool-binding.js';
 import { effectiveReplyDelivery, type ReplyDelivery } from './reply-delivery.js';
 import {
   resolveSkillInjectionModeForApp,
@@ -87,6 +87,7 @@ import { resolveConditionalLine, resolveResponseStyleContract } from '../skills/
 import {
   getSessionPersistentBackendType,
   isRemoteBackendSession,
+  isSuspendableBackendType,
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
   probePersistentBackendTargets,
@@ -137,7 +138,6 @@ import {
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
-  larkTransportEnabled,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
@@ -1371,7 +1371,7 @@ function renderWhiteboardBlock(opts?: { whiteboardId?: string; noTransport?: boo
   // 两条与传输无关，保留。transcript 换成「写进最终回复即可」；noTransport 优先。
   const tailKey = opts.noTransport
     ? 'ai.whiteboard.block_tail_no_transport'
-    : opts.replyDelivery === 'transcript'
+    : opts.replyDelivery === 'transcript' || isCodexAppCliId(opts.cliId)
       ? 'ai.whiteboard.block_tail_transcript'
       : 'ai.whiteboard.block_tail_send';
   return [
@@ -1620,7 +1620,9 @@ function sessionIsNoTransport(larkAppId?: string, chatId?: string): boolean {
   if (larkAppId) {
     try { apiOnly = getBot(larkAppId).config.apiOnly; } catch { apiOnly = undefined; }
   }
-  return !larkTransportEnabled({ chatId, apiOnly });
+  // The scheduled execution address has no chat, but its explicit result route
+  // and managed tools still need the ordinary send/identity prompt contract.
+  return !larkToolIdentityEnabled({ chatId, apiOnly });
 }
 
 /** The operator-configured extra response-style contract as a `<botmux_response_style>`
@@ -2553,6 +2555,7 @@ export function buildNewTopicCliInput(
       senderOpenId: sender?.openId,
     });
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
+    cliId,
     whiteboardId: opts?.whiteboardId,
     noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
     replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
@@ -2877,10 +2880,11 @@ export function buildFollowUpBlocks(
   if (summaryMemoryBlock) blocks.push({ key: 'summaryMemory', text: summaryMemoryBlock });
   if (responseStyleBlock && !bare) blocks.push({ key: 'responseStyle', text: responseStyleBlock });
   if (formattingBlock && !bare) blocks.push({ key: 'formatting', text: formattingBlock });
-  // transcript：不注入 reminder（判定同样落在 KEY 选择层，hook 模式的 sidecar 自然为空
-  // → buildFollowUpCliInput 回退 inline 且不写 sidecar）。
-  if (opts?.cliId !== 'mira' && !transcript && !opts?.omitReminder) {
-    // All non-Mira CLIs — including Hermes, which no longer gets reverse
+  // Codex App 的最终答复由 runner 自动交付。只省略普通发信提醒，保留消息位置、
+  // 发送者以及程序调用和值班轮次各自的回复约定。
+  const codexAppChat = isCodexAppCliId(roleCliId) && !noTransport && !isDutyTurn(opts?.turnId);
+  if (opts?.cliId !== 'mira' && !transcript && !codexAppChat && !opts?.omitReminder) {
+    // Send-mode CLIs — including Hermes, which no longer gets reverse
     // send-first guidance (#653) and now shares this standard path — get the
     // anti-resend variant only when the experimental dashboard toggle is on
     // (config.noVisibleOutputHint, default OFF); otherwise the reminder is
@@ -3056,7 +3060,7 @@ export function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
  *  hook can run (an allowlist). */
-const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc']);
+const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'hc']);
 
 /**
  * 判定该 turn 是否走 hook 注入模式（#794 默认开启）。以下守卫全部满足才走 hook，任一
@@ -3674,6 +3678,7 @@ function buildFollowUpCliInputUnmarked(
     zeroInjection,
   });
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
+    cliId: opts.cliId,
     whiteboardId: opts.whiteboardId,
     noTransport,
     // 续轮：按本会话冻结沙箱判（与 buildFollowUpBlocks 同一口径）。
@@ -4087,11 +4092,12 @@ export function rememberLastCliInput(
   userPrompt: string,
   cliInput: string | CliTurnPayload,
   inputTurnId: string | undefined,
-  opts?: { codexAppInputAccepted?: boolean },
+  opts?: { codexAppInputAccepted?: boolean; preserveRecoveryCard?: boolean },
 ): void {
-  // A real CLI input means the post-restart silence is over — let the normal
-  // card flow resume for this and subsequent turns.
-  ds.suppressRecoveryCard = undefined;
+  // A real non-silent CLI input means the post-restart silence is over. Silent
+  // scheduled cold-resumes/continuations are not human turns: keeping the
+  // recovery fence prevents their ready/idle frames from creating group UI.
+  if (opts?.preserveRecoveryCard !== true) ds.suppressRecoveryCard = undefined;
   ds.lastUserPrompt = userPrompt;
   const normalized = typeof cliInput === 'string' ? { content: cliInput } : cliInput;
   const dsInputIsFollowUp = normalized.isFollowUp === true
@@ -4153,7 +4159,7 @@ export function rememberLastCliInput(
  * Lark thread without having to skip recovery altogether.
  */
 export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
-  return backendType !== 'pty';
+  return isSuspendableBackendType(backendType);
 }
 
 // Optional chaining: some unit tests mock ../config.js with a minimal config
@@ -6597,7 +6603,7 @@ function snapshotScheduledInput(ds: DaemonSession): () => void {
     };
   }
   const restoreLive = capture(ds, [...shared, 'suppressRecoveryCard']);
-  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough',
+  const restoreRow = capture(ds.session, [...shared, 'turnReplyContexts', 'replyTargets', 'replyTargetsPrunedThrough', 'replyTargetsEvictedAt',
     'lastMessageAt', 'silentScheduleNextStep', 'lastAttachments', 'lastLocalImages']);
   return () => { restoreLive(); restoreRow(); };
 }
@@ -7442,7 +7448,7 @@ export async function executeScheduledTask(
           } else delete existing.session.silentScheduleNextStep;
           existing.session.lastMessageAt = new Date(activityAt).toISOString();
           freezeScheduledReplyTarget(existing);
-          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId);
+          rememberLastCliInput(existing, task.prompt, input, scheduledTurnId, { preserveRecoveryCard: silent });
         } catch (error) {
           restoreInput();
           // Never extend this catch across send/fork: a worker may then own the input.
@@ -7632,7 +7638,7 @@ export async function executeScheduledTask(
     // refused durable admission can resume the same run/turn without losing the
     // admitted requester provenance.
     ds.scheduledStagedInput = prompt;
-    rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId);
+    rememberLastCliInput(ds, task.prompt, prompt, scheduledTurnId, { preserveRecoveryCard: silent });
     if (silent) armSilentScheduledTurn(ds, scheduledTurnId);
     try {
       if (!(await persistDispatch(ds))) {

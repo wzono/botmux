@@ -1,4 +1,6 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { normalizeBackendType } from '../../src/core/backend-type.js';
+import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { assertExecutionCapacityObservationInit, assertExecutionCapacityObservationIdentity, assertExecutionCapacityObservationMutationAllowed } from '../../src/core/execution-capacity-observation-gate.js';
@@ -10,6 +12,7 @@ import { parseTestMsEnv } from '../../src/utils/timing.js';
 import { stripAnsiScreenText } from '../../src/utils/idle-detector.js';
 import { captureTraexPromptCheckpoint, inspectTraexFailedPrompt, withTraexFailedPrompt } from '../../src/services/traex-prompt-checkpoint.js';
 import { traeSessionsRoot } from '../../src/services/traex-paths.js';
+import { resolveSandboxInstallLayout, filterSelfBinaryExecEntries, selectCliExecutableCarveBin } from '../../src/adapters/cli/install-root-masks.js';
 /**
  * Execute ONE real function or named callback of src/worker.ts against an injected
  * module scope, without importing the worker (its module body installs process
@@ -53,6 +56,7 @@ import {
 } from '../../src/utils/cli-usage-limit.js';
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { larkTransportEnabled } from '../../src/core/types.js';
+import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { CompactCodexProgress, cotToolExitCode } from '../../src/services/codex-app-progress.js';
 import { isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
@@ -84,7 +88,10 @@ import {
 import { shouldAcceptAntigravityDiscoveredSessionId } from '../../src/services/antigravity-bridge-decision.js';
 import {
   antigravityDeferredPreservedFinalSuppressed,
+  antigravityFoldedSuccessorFinalCoversCandidate,
   antigravityPreviewSuppressedByFinalSend,
+  buildAntigravityDeferredPreservedBatch,
+  resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
 } from '../../src/services/antigravity-background-reply.js';
@@ -379,6 +386,27 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'assertExecutionCapacityObservationInit') return assertExecutionCapacityObservationInit;
   if (key === 'assertExecutionCapacityObservationIdentity') return assertExecutionCapacityObservationIdentity;
   if (key === 'assertExecutionCapacityObservationMutationAllowed') return assertExecutionCapacityObservationMutationAllowed;
+  if (key === 'normalizeBackendType') return normalizeBackendType;
+  if (key === 'submitFailureChains') return (scope.submitFailureChains ??= createSubmitFailureChainController());
+  if (key === 'argvDurableInitialPromptCompletion') return (scope.argvDurableInitialPromptCompletion ??= undefined);
+  if (key === 'spawnArgvTurnStartCancelled') return (scope.spawnArgvTurnStartCancelled ??= false);
+  // Extracted spawn bodies cross the real tmux gate before their intended stop.
+  // Keep that boundary deterministic and I/O-free unless a fixture supplies its
+  // own backend implementation; real worker integration tests never use these.
+  if (key === 'TmuxBackend') return (scope.TmuxBackend ??= {
+    sessionName: () => 'bmx-harness',
+    probeSessionForReadIsolation: () => 'missing',
+  });
+  if (key === 'recordedTmuxSocket') return (scope.recordedTmuxSocket ??= () => undefined);
+  if (key === 'resolveManagedTmuxPlacement') return (scope.resolveManagedTmuxPlacement ??= () => ({ socketName: undefined, probe: 'missing' }));
+  if (key === 'resolveTmuxBackendGate') return (scope.resolveTmuxBackendGate ??= () => ({
+    probe: 'missing', available: true, reason: '', hasExistingSession: false, existingSessionUnknown: false,
+  }));
+  if (key === 'resolveTmuxWithHcFallback') return (scope.resolveTmuxWithHcFallback ??= async () => ({ action: 'tmux' }));
+  if (key === 'reconcileBiasedReattachProbe') return (scope.reconcileBiasedReattachProbe ??= (frozen: unknown) => frozen);
+  if (key === 'resolveTmuxVersionAtSessionBoundary') return (scope.resolveTmuxVersionAtSessionBoundary ??= () => null);
+  if (key === 'resolveTmuxStartupServerVersion') return (scope.resolveTmuxStartupServerVersion ??= () => null);
+  if (key === 'tmuxSupportsRemainOnExitFailed') return (scope.tmuxSupportsRemainOnExitFailed ??= () => true);
   if (key === 'observationAttachmentAttempted') return (scope.observationAttachmentAttempted ??= false);
   if (key === 'verifyExecutionCapacityObservationAttachment') return loadWorkerFunction(key, scope);
   if (key === 'bridgeNativeAttributionScope' || key === 'reportUnconsumedBridgeAttribution') return loadWorkerFunction(key, scope);
@@ -648,6 +676,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'cotToolExitCode') return cotToolExitCode;
     if (key === 'isCodexFamilyCliId') return isCodexFamilyCliId;
     if (key === 'sessionLarkTransportEnabled') return larkTransportEnabled;
+    // spawnCliBody now uses the identity-aware predicate (private schedules and
+    // matching CLI headless keep tool identity). The bun source-slice harness must
+    // bind the real implementation or the free variable is undefined.
+    if (key === 'larkToolIdentityEnabled') return larkToolIdentityEnabled;
     // Both helpers need the caller's live state, including the current turn's
     // mutable accumulator when the timer or terminal flush fires.
     if (key === 'validatedLaunchEnv' || key === 'appendThinkingEntries') {
@@ -923,7 +955,10 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
     if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
+    if (key === 'antigravityFoldedSuccessorFinalCoversCandidate') return antigravityFoldedSuccessorFinalCoversCandidate;
     if (key === 'antigravityPreviewSuppressedByFinalSend') return antigravityPreviewSuppressedByFinalSend;
+    if (key === 'buildAntigravityDeferredPreservedBatch') return buildAntigravityDeferredPreservedBatch;
+    if (key === 'resolveAntigravityFoldedSuccessorFinalDelivery') return resolveAntigravityFoldedSuccessorFinalDelivery;
     if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
@@ -983,6 +1018,13 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // function's free variable must resolve to the real pure implementation
     // (returns false for non-atomcode cli ids such as the TraeX gate tests).
     if (key === 'shouldSkipScratchResumeProbe') return shouldSkipScratchResumeProbe;
+    // #5973 moved the install-root derivation into this layout resolver; the
+    // AST-extracted spawnCliBody cannot see worker.ts's static import, so bind
+    // the real pure implementation (source/npm layout under the test runtime).
+    if (key === 'resolveSandboxInstallLayout') return resolveSandboxInstallLayout;
+    // Same for the standalone self-entry/carve filters used deeper in spawnCliBody.
+    if (key === 'filterSelfBinaryExecEntries') return filterSelfBinaryExecEntries;
+    if (key === 'selectCliExecutableCarveBin') return selectCliExecutableCarveBin;
     // #3952 added model-removal evidence calls inside emitReadyCodexTurns /
     // handleExactTurnInterrupt; extracted-function harnesses resolve the real
     // pure policy instead of falling back to an undefined global.

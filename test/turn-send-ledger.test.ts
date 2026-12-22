@@ -32,6 +32,32 @@ describe('TurnSendLedger', () => {
     }
   });
 
+  it('lists finals from legacy flat ledger records for the cross-turn matcher', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ledger-list-legacy-'));
+    try {
+      const ledger = new TurnSendLedger(root);
+      const legacyKey = { larkAppId: 'cli_legacy', sessionId: 'session_legacy', turnId: 'turn_legacy' };
+      await ledger.execute(legacyKey, 'final', 'legacy final', async () => 'om_legacy', {
+        sentAtMs: 1_700_000_000_000,
+      });
+      // Move the session-scoped record to the pre-session-layout flat path.
+      const sessionDir = turnSendLedgerSessionDir(root, legacyKey.sessionId);
+      const file = readdirSync(sessionDir).find(name => name.endsWith('.json'))!;
+      renameSync(join(sessionDir, file), join(root, 'turn-send-ledger', file));
+
+      const records = ledger.listFinalsForSession({
+        larkAppId: legacyKey.larkAppId,
+        sessionId: legacyKey.sessionId,
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]?.final?.messageId).toBe('om_legacy');
+      // Other apps/sessions stay filtered out.
+      expect(ledger.listFinalsForSession({ larkAppId: 'cli_other', sessionId: legacyKey.sessionId })).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps unmarked final publishers on their existing contract when the global rollout switch is on', async () => {
     const root = mkdtempSync(join(tmpdir(), 'handoff-unmarked-'));
     const previous = process.env.BOTMUX_FINAL_OUTPUT_HANDOFF;
@@ -437,6 +463,41 @@ describe('TurnSendLedger', () => {
       expect(result).toEqual({ removed: 1, retained: 1 });
       expect(existsSync(completedPath)).toBe(false);
       expect(existsSync(stuckPath)).toBe(true);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes expired scheduled rejection tombstones with their older completed receipts', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-turn-send-ledger-'));
+    try {
+      const ledger = new TurnSendLedger(dataDir);
+      const completedKey = { ...key, turnId: 'schedule-result:completed' };
+      const rejectedKey = { ...key, turnId: 'schedule-result:rejected' };
+      const eventAtMs = Date.now();
+      await ledger.execute(completedKey, 'final', 'done', async () => 'om_done', {
+        scheduleResultEventAtMs: eventAtMs,
+      });
+      await expect(ledger.execute(rejectedKey, 'final', 'rejected', async () => {
+        throw new Error('definite rejection');
+      }, { fenced: true, noSideEffect: () => true, scheduleResultEventAtMs: eventAtMs + 1 }))
+        .rejects.toThrow('definite rejection');
+      expect(ledger.inspect({ sessionId: key.sessionId, turnId: rejectedKey.turnId })[0])
+        .toMatchObject({ state: 'rejected', rejectedAtMs: eventAtMs + 1 });
+
+      const future = eventAtMs + 31 * 24 * 60 * 60_000;
+      await ledger.withReceiptLock(completedKey, async () => {
+        const busy = await ledger.pruneCompleted(future);
+        expect(busy).toEqual({ removed: 0, retained: 2 });
+        expect(existsSync(ledger.recordPath(completedKey))).toBe(true);
+        expect(existsSync(ledger.recordPath(rejectedKey))).toBe(true);
+      });
+
+      const result = await ledger.pruneCompleted(future);
+
+      expect(result).toEqual({ removed: 2, retained: 0 });
+      expect(existsSync(ledger.recordPath(completedKey))).toBe(false);
+      expect(existsSync(ledger.recordPath(rejectedKey))).toBe(false);
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }
