@@ -138,6 +138,7 @@ import { validateAdoptTarget, adoptTargetKey, adoptTargetLabel, type AdoptableSe
 import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import { validateOrcaAdoptTarget } from './orca-adopt-discovery.js';
 import { adoptedFromForTarget, isOrcaAdoptTarget, isZellijAdoptTarget, type LiveAdoptTarget } from './adopt-target.js';
+import { parseNamedAdopt, matchNamedThreads, rememberNamedPicker } from '../services/codex-named-adopt.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
 import {
   AgyCliServerClient,
@@ -221,7 +222,7 @@ import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, 
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
-import { t, localeForBot, type Locale } from '../i18n/index.js';
+import { t, localeForBot, promptOverride, type Locale } from '../i18n/index.js';
 import { agentManagedNoteSuffix } from '../services/agent-managed-config-note.js';
 import { runSkillsImCommand } from './skills/im-command.js';
 import { fetchDaemonIpc } from './daemon-ipc-auth.js';
@@ -3319,8 +3320,17 @@ export async function handleCommand(
   // (chat-scope) session triggered from inside a Lark thread anchors them into
   // that thread (resolveSessionReplyTarget turnId gate) instead of leaking a
   // plain top-level message.
-  const sessionReply = (rid: string, content: string, msgType?: string) =>
-    deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
+  let replyAttemptFailed = false;
+  const sessionReply = async (rid: string, content: string, msgType?: string) => {
+    try {
+      const result = await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
+      replyAttemptFailed = false;
+      return result;
+    } catch (replyErr) {
+      replyAttemptFailed = true;
+      throw replyErr;
+    }
+  };
   const replyHere: GuardReply = (content) => sessionReply(rootId, content);
   const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
   const logTag = ds ? tag(ds) : rootId.substring(0, 12);
@@ -5147,7 +5157,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.assistant.cwd_locked', undefined, loc));
           break;
         }
-        const targetPath = message.content.replace(/^\/cd\s*/, '').trim();
+        const targetPath = message.content.replace(/^\/cd\s*/i, '').trim();
         if (!targetPath) {
           await sessionReply(rootId, t('cmd.cd.usage', undefined, loc));
           break;
@@ -5341,7 +5351,7 @@ export async function handleCommand(
           logger.warn(`[${logTag}] Repo switch refused: remote session requires explicit close before replacement`);
           break;
         }
-        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/, '').trim();
+        const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/i, '').trim();
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;
@@ -6730,7 +6740,7 @@ export async function handleCommand(
       }
 
       case '/schedule': {
-        const scheduleArgs = message.content.replace(/^\/schedule\s*/, '');
+        const scheduleArgs = message.content.replace(/^\/schedule\s*/i, '');
         const chatId = ds?.chatId!;
         const scheduleKnownPeerBot = !!larkAppId
           && message.senderId !== getBot(larkAppId).botOpenId
@@ -6766,7 +6776,7 @@ export async function handleCommand(
       }
 
       case '/dashboard': {
-        const dashboardArgs = message.content.replace(/^\/dashboard\s*/, '');
+        const dashboardArgs = message.content.replace(/^\/dashboard\s*/i, '');
         const chatId = ds?.chatId ?? message.chatId ?? '';
         await handleDashboardCommand(message, dashboardArgs, rootId, chatId, deps, larkAppId);
         logger.info(`[${logTag}] Dashboard command handled (sub=${dashboardArgs.trim().split(/\s+/)[0] || 'overview'})`);
@@ -6795,7 +6805,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('role.no_chat', undefined, loc));
           break;
         }
-        const roleArgs = message.content.replace(/^\/role\s*/, '');
+        const roleArgs = message.content.replace(/^\/role\s*/i, '');
         await handleRoleCommand(roleArgs, rootId, chatId, larkAppId, message.senderId, deps);
         logger.info(`[${logTag}] Role command handled`);
         break;
@@ -6872,7 +6882,7 @@ export async function handleCommand(
       }
 
       case '/pair': {
-        const code = message.content.replace(/^\/pair\s*/, '').trim();
+        const code = message.content.replace(/^\/pair\s*/i, '').trim();
         if (!larkAppId) { await sessionReply(rootId, t('role.no_chat', undefined, loc)); break; }
         if (!code) { await sessionReply(rootId, t('pair.usage', undefined, loc)); break; }
         // Resolve the sender's canonical union_id (best-effort) so the web
@@ -6956,7 +6966,7 @@ export async function handleCommand(
       }
 
       case '/login': {
-        const subCmd = message.content.replace(/^\/login\s*/, '').trim();
+        const subCmd = message.content.replace(/^\/login\s*/i, '').trim();
         // 先定位本 bot 配置——token 状态与 OAuth URL 都按 per-bot appId/brand 走。
         const botCfg2 = ds ? getBot(ds.larkAppId).config : (larkAppId ? getBot(larkAppId).config : getAllBots()[0]?.config);
         if (!botCfg2?.larkAppId || (!botCfg2.larkAppSecret && !botCfg2?.clientAssertion && botCfg2.larkTransport?.mode !== 'hosted')) {
@@ -7889,7 +7899,11 @@ export async function handleCommand(
             await replyNoSession(replyHere, loc);
             break;
           }
-          await handleCodexAppAdoptCommand(adoptArgs, rootId, ds, deps, larkAppId);
+          if (/\s/u.test(adoptArgs) && (!message.senderId || !canOperateForCommandMessage(ds.larkAppId, ds.chatId, message))) {
+            await sessionReply(rootId, t('card.grant.toast_no_repo_perm', undefined, loc));
+            break;
+          }
+          await handleCodexAppAdoptCommand(adoptArgs, rootId, ds, deps, message.senderId, larkAppId);
           break;
         }
 
@@ -10124,7 +10138,14 @@ export async function handleCommand(
       }
     }
   } catch (err: any) {
-    logger.error(`[${logTag}] Command ${cmd} error: ${err.message}`);
+    logger.error(`[${logTag}] Command ${cmd} error: ${err?.message ?? err}`);
+    if (!replyAttemptFailed) {
+      try {
+        await deps.sessionReply(rootId, t('cmd.internal_error', { cmd }, loc), undefined, larkAppId, message.messageId);
+      } catch (replyErr: any) {
+        logger.debug(`[${logTag}] Command ${cmd} error reply failed: ${replyErr?.message ?? replyErr}`);
+      }
+    }
   }
 }
 
@@ -10133,6 +10154,7 @@ async function handleCodexAppAdoptCommand(
   rootId: string,
   ds: DaemonSession,
   deps: CommandHandlerDeps,
+  senderId: string | undefined,
   larkAppId?: string,
 ): Promise<void> {
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -10142,12 +10164,21 @@ async function handleCodexAppAdoptCommand(
   const sourceSession = ds.session;
   const sourceActiveKey = activeSessionKey(ds);
 
+  const byName = /\s/u.test(args);
+  const query = byName ? parseNamedAdopt(args) : undefined;
+  if (byName && !query) {
+    await sessionReply(rootId, t('cmd.codex_app_adopt.invalid_project', undefined, loc));
+    return;
+  }
+
+  // The same Session object survives a Codex thread switch while pages are loading.
+  const expectedRouteRevision = query ? (sourceSession.projectRouteRevision ?? 0) : undefined;
   let threads: CodexAppThreadSummary[];
   try {
     threads = await listCodexAppThreads({
       codexBin: botCfg.cliPathOverride,
       cwd: getSessionWorkingDir(ds),
-      limit: 50,
+      ...(query ? { projectCwd: query.cwd, limit: 100 } : { limit: 50 }),
     });
   } catch (err: any) {
     await sessionReply(rootId, t('cmd.codex_app_adopt.list_failed', { error: err?.message ?? String(err) }, loc));
@@ -10164,19 +10195,35 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
+  if (expectedRouteRevision !== undefined && (sourceSession.projectRouteRevision ?? 0) !== expectedRouteRevision) {
+    await sessionReply(rootId, t('cmd.codex_app_adopt.expired', undefined, loc));
+    return;
+  }
+  if (query) threads = matchNamedThreads(query, threads);
   if (threads.length === 0) {
-    await sessionReply(rootId, t('cmd.codex_app_adopt.no_threads', undefined, loc));
+    await sessionReply(rootId, t(query ? 'cmd.codex_app_adopt.no_match' : 'cmd.codex_app_adopt.no_threads', undefined, loc));
     return;
   }
 
+  if (query && threads.length > 1) {
+    if (threads.length > 50) {
+      await sessionReply(rootId, t('cmd.codex_app_adopt.narrow_search', undefined, loc));
+      return;
+    }
+    if (!senderId) return;
+    const pickerId = rememberNamedPicker(sourceSession, senderId, query, threads);
+    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project });
+    await sessionReply(rootId, card, 'interactive');
+    return;
+  }
   if (args) {
-    const target = threads.find(t => t.threadId === args || t.threadId.startsWith(args));
+    const target = query ? threads[0] : threads.find(t => t.threadId === args || t.threadId.startsWith(args));
     if (!target) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: args }, loc));
       return;
     }
     try {
-      await startCodexAppThreadSession(target, ds, deps, larkAppId);
+      await startCodexAppThreadSession(target, ds, deps, larkAppId, expectedRouteRevision);
     } catch (err) {
       // The capability rejection is a user-facing configuration outcome: reply
       // with localized, actionable copy instead of letting handleCommand's
@@ -10262,6 +10309,7 @@ export async function startCodexAppThreadSession(
   ds: DaemonSession,
   deps: CommandHandlerDeps,
   larkAppId?: string,
+  expectedRouteRevision?: number,
 ): Promise<void> {
   if (ds.session.cliInstanceBinding) throw new Error('A bound Codex instance session cannot adopt an external App thread; use a new session');
   const sessionReply = (rid: string, content: string, msgType?: string) =>
@@ -10291,6 +10339,10 @@ export async function startCodexAppThreadSession(
         && candidate.session.status === 'active',
     );
     if (!current || current !== ds) return { status: 'gone' as const };
+    // A newer adoption can commit between the lookup check and acquiring this gate.
+    if (expectedRouteRevision !== undefined && (current.session.projectRouteRevision ?? 0) !== expectedRouteRevision) {
+      return { status: 'stale' as const, anchor: sessionAnchorId(current) };
+    }
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
       return {
         status: 'pending' as const,
@@ -10387,6 +10439,10 @@ export async function startCodexAppThreadSession(
   });
   if (switched.status === 'gone') {
     await replyNoSession((content) => sessionReply(sessionAnchorId(ds), content), loc);
+    return;
+  }
+  if (switched.status === 'stale') {
+    await sessionReply(switched.anchor, t('cmd.codex_app_adopt.expired', undefined, loc));
     return;
   }
   if (switched.status === 'pending') {
@@ -10590,7 +10646,11 @@ export async function startAntigravitySharedConversationSession(
     );
     if (!current || current !== ds) return { status: 'gone' as const };
     if (hasProtectedSessionMutationOwnership(current) || current.session.antigravitySharedOpening?.phase === 'creating') {
-      return { status: 'pending' as const, anchor: sessionAnchorId(current) };
+      return {
+        status: 'pending' as const,
+        anchor: sessionAnchorId(current),
+        message: sessionMutationBlockedMessage(current, 'switch_antigravity_shared', loc),
+      };
     }
     if (
       current.session.sharedServer
@@ -10797,7 +10857,10 @@ export async function startAntigravitySharedConversationSession(
     return;
   }
   if (switched.status === 'pending') {
-    await sessionReply(switched.anchor, t('cmd.antigravity_shared_adopt.pending_mutation', undefined, loc));
+    // Owner-specific guard wording is the default; an explicit customization of
+    // the legacy keyed refusal still wins, matching the old t() priority.
+    const legacyOverride = promptOverride('cmd.antigravity_shared_adopt.pending_mutation', loc);
+    await sessionReply(switched.anchor, legacyOverride ?? switched.message);
     return;
   }
   if (switched.status === 'source_changed') {

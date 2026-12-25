@@ -34,7 +34,10 @@ vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn(), forkWorker: vi.fn(), killStalePids: vi.fn(), sweepDeadPidMarkers: vi.fn(),
   getActiveSessionsRegistry: (...args: unknown[]) => activeRegistryMock(...args), getCurrentCliVersion: vi.fn(() => '1.0.0'),
 }));
-vi.mock('../src/adapters/hook-installer.js', () => ({ hasInstalledPromptHookCached: vi.fn(() => true) }));
+vi.mock('../src/adapters/hook-installer.js', () => ({
+  hasInstalledPromptHookCached: vi.fn(() => true),
+  hasInstalledSessionRulesHookCached: vi.fn(() => false),
+}));
 vi.mock('../src/core/protected-http-egress.js', () => ({ collectProtectedHttpEgressPolicies: vi.fn(() => []) }));
 
 import { normalizeSessionTagConfig } from '../src/services/session-tag-config-validation.js';
@@ -47,7 +50,7 @@ import type { TopicSummary } from '../src/services/topic-search/query.js';
 import * as topicQuery from '../src/services/topic-search/query.js';
 import * as topicSources from '../src/services/topic-search/sources.js';
 import type { Session } from '../src/types.js';
-import { buildFollowUpCliInput, buildNewTopicCliInput } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, buildHookEnvelope, buildNewTopicCliInput } from '../src/core/session-manager.js';
 import { claimPromptContext, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 import { invalidateCustomizationCache, setResponseStyle } from '../src/services/customization-store.js';
 
@@ -217,10 +220,23 @@ describe('related topic prompt integration', () => {
     expect(result.content).not.toContain('<user_message>');
   });
 
+  it('yields topics to the Codex byte limit where Claude Code still has room', () => {
+    const core = `<botmux_reminder>${'提醒'.repeat(1550)}</botmux_reminder>`; // about 9.3k bytes, 3.1k characters
+    const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) => summary(`om_${i}`, `s_${i}`)));
+    const build = (cliId: string) => buildHookEnvelope(
+      [{ key: 'reminder', text: core }, { key: 'relatedTopics', text: related }],
+      new Set(['reminder', 'relatedTopics']), cliId);
+    expect(build('claude-code')).toBe(`${core}\n\n${related}`);
+    const codex = build('codex');
+    expect(codex.startsWith(core)).toBe(true);
+    expect(Buffer.byteLength(codex)).toBeLessThanOrEqual(10_000);
+    expect((codex.match(/<topic /g) ?? []).length).toBeLessThan(5);
+  });
+
   it('keeps related topics ahead of the optional response style when both want the budget', () => {
     // Discriminating regression for assembly-repairs/response-style-hook-budget.patch.
-    // The operator rule (~1.3KB) and a large related-topics hint compete for the same
-    // 8000-char hook envelope. Without the repair the style block joins the core first,
+    // The operator rule and a large related-topics hint compete for the same hook
+    // envelope budget. Without the repair the style block joins the core first,
     // relatedTopics is fitted into whatever is left, and this opening either loses the
     // topics or overflows (claimPromptContext returns undefined). With the repair
     // relatedTopics stays intact and the optional style block is simply omitted.
