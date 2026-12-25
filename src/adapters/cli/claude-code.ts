@@ -1255,6 +1255,7 @@ export function createClaudeCodeAdapter(pathOverride?: string, configDir?: strin
     // 可选集合只有 /v1/models 知道，官方账户则与 /model 选择器同源。
     modelChoices: CLI_MODEL_CHOICES['claude-code'],
     detectModels: (options) => detectClaudeModels({
+      onModelLabel: options?.onModelLabel,
       env: options?.env,
       settingsEnv: options?.settingsEnv,
       allowImplicitConfigRoot: options?.allowImplicitConfigRoot,

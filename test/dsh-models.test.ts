@@ -23,12 +23,18 @@ cat "$DSH_HOME/$2.yml"
       } } },
     ]));
     sync([...ids, ids[0]]);
-    expect(await buildModelChoicesResponse('dsh', opts)).toMatchObject({ source: 'live', models: ids });
+    const response = await buildModelChoicesResponse('dsh', opts);
+    expect(response).toMatchObject({ source: 'live', models: ids });
+    expect(response.modelCapabilities).toEqual(ids.map(slug => ({
+      slug, displayName: 'display', serviceTiers: [],
+    })));
     sync(ids.slice(3));
     expect((await buildModelChoicesResponse('dsh', opts)).models).toEqual(ids.slice(3));
     expect((await buildModelChoicesResponse('dsh', { ...opts, dshProfile: 'missing' })).source).toBe('static');
     writeFileSync(join(root, 'settings.yaml'), 'agent-default-model: {provider: other}');
-    expect((await buildModelChoicesResponse('dsh', opts)).models).toEqual(['foreign']);
+    const other = await buildModelChoicesResponse('dsh', opts);
+    expect(other.models).toEqual(['foreign']);
+    expect(other.modelCapabilities).toBeUndefined();
     const args = createDshAdapter(bin).buildArgs({
       sessionId: 'test', workingDir: root, model: ids[4], dshProfile: 'sdk', resume: false,
     });
