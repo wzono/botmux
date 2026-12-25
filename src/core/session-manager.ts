@@ -3162,12 +3162,22 @@ export function buildHookEnvelope<K extends string>(
   cliId: string | undefined,
 ): string {
   const selected = blocks.filter(block => keys.has(block.key));
-  const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
+  const fixed = selected
+    .filter(block => block.key !== 'relatedTopics' && block.key !== 'responseStyle')
+    .map(block => block.text)
+    .join('\n\n');
   const related = selected.find(block => block.key === 'relatedTopics')?.text;
-  if (!related) return core;
-  const withCore = (hint: string): string => [core, hint].filter(Boolean).join('\n\n');
-  const fitted = fitRelatedTopicsHintToBudget(related, hint => hookEnvelopeFits(withCore(hint), cliId));
-  return fitted ? withCore(fitted) : core;
+  const withFixed = (hint: string): string => [fixed, hint].filter(Boolean).join('\n\n');
+  const fittedRelated = related
+    ? fitRelatedTopicsHintToBudget(related, hint => hookEnvelopeFits(withFixed(hint), cliId))
+    : '';
+  const upstream = withFixed(fittedRelated);
+  const style = selected.find(block => block.key === 'responseStyle')?.text;
+  // relatedTopics is an upstream capability and wins every collision. The local
+  // style contract is optional: append it only when the complete block fits,
+  // otherwise omit it without changing/truncating the upstream envelope.
+  const withStyle = style ? [upstream, style].filter(Boolean).join('\n\n') : upstream;
+  return style && hookEnvelopeFits(withStyle, cliId) ? withStyle : upstream;
 }
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
