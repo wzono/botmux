@@ -22,7 +22,7 @@ import {
 } from '../setup/cli-selection.js';
 import { createCliAdapterSync, rawCliExecutable, resolveCommand } from '../adapters/cli/registry.js';
 import { CLI_MODEL_CHOICES } from '../adapters/cli/model-choices.js';
-import { parseDebugModelCapabilitiesJson, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
+import { parseDebugModelCapabilitiesJson, sanitizeCatalogDisplayName, type DebugModelCapabilities } from '../adapters/cli/model-catalog-json.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions } from '../adapters/cli/types.js';
 import { detectAidenCodexModels } from './aiden-model-catalog.js';
 import { detectTtadkModels, ttadkToolForWrapper, type TtadkDetectedCatalog } from './ttadk-model-catalog.js';
@@ -354,8 +354,15 @@ async function detectModelCatalogWith(
                 ? await adapter.detectModelCapabilities({ env: opts?.probeEnv })
                 : undefined;
             const aidenDetector = opts?.aidenCodexDetector ?? detectAidenCodexModels;
+            const labels = new Map<string, string>();
             const adapterProbeOptions: CliModelDetectionOptions = {
               env: probeEnv,
+              ...(opt.cliId === 'dsh' || opt.cliId === 'claude-code' ? {
+                onModelLabel(slug: string, label: string) {
+                  const name = sanitizeCatalogDisplayName(label);
+                  if (name && name !== slug && name.length <= 256) labels.set(slug, name);
+                },
+              } : {}),
               ...(opts?.dshProfile ? { dshProfile: opts.dshProfile } : {}),
               ...(opts?.probeSettingsEnv && Object.keys(opts.probeSettingsEnv).length > 0
                 ? { settingsEnv: opts.probeSettingsEnv }
@@ -374,12 +381,15 @@ async function detectModelCatalogWith(
             // Claude append 与 Qoder 离线内置回退带不可枚举标记：它们不是
             // 成功 live 目录，不写 TTL 缓存，端点/CLI 恢复后下次请求会重新探测。
             const staticFallback = isStaticFallbackCatalog(models) || isStaticFallbackCatalog(capabilities);
+            const displayRows = capabilities ?? (!staticFallback && !opt.wrapperCli && labels.size
+              ? models.map(slug => ({ slug, displayName: labels.get(slug), serviceTiers: [] }))
+              : undefined);
             const detected: DetectedModelCatalog = {
               models: [...models],
               // A wrapper can remap models or credentials. Until its probe runs
               // through the real launcher, expose only the legacy slug list.
-              ...((!opt.wrapperCli || opts?.capabilitiesDetector) && capabilities && capabilities.length > 0
-                ? { modelCapabilities: capabilities }
+              ...((!opt.wrapperCli || opts?.capabilitiesDetector) && displayRows && displayRows.length > 0
+                ? { modelCapabilities: displayRows }
                 : {}),
               ...(claudePickerReplace ? { claudePickerReplace: true as const } : {}),
               ...(staticFallback ? { staticFallback: true as const } : {}),
