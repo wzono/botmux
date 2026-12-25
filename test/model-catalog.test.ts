@@ -355,7 +355,7 @@ describe('detectModels（live 探测，fail-soft）', () => {
         modelPicker: {
           replaceBuiltInOptions: true,
           options: [
-            { model: 'team-plan:62:gpt-6-2-sol' },
+            { model: 'team-plan:62:gpt-6-2-sol', label: '  team/gpt-6.2-sol/800K  ' },
             { model: 'agent-plan:0:glm-5-4-261123' },
           ],
         },
@@ -377,6 +377,10 @@ describe('detectModels（live 探测，fail-soft）', () => {
       expect(response.models).toEqual([
         'team-plan:62:gpt-6-2-sol',
         'agent-plan:0:glm-5-4-261123',
+      ]);
+      expect(response.modelCapabilities).toEqual([
+        { slug: 'team-plan:62:gpt-6-2-sol', displayName: 'team/gpt-6.2-sol/800K', serviceTiers: [] },
+        { slug: 'agent-plan:0:glm-5-4-261123', serviceTiers: [] },
       ]);
     } finally {
       rmSync(root, { recursive: true, force: true });

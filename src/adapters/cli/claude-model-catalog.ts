@@ -184,6 +184,7 @@ export function readClaudeModelCatalogFromRoot(root: string): readonly string[] 
 export interface ClaudeModelPickerConfig {
   readonly models: readonly string[];
   readonly replaceBuiltInOptions: boolean;
+  readonly labels?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -196,6 +197,7 @@ export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig 
   if (!isRecord(picker) || !Array.isArray(picker.options)) return null;
 
   const models: string[] = [];
+  const labels = new Map<string, string>();
   const seen = new Set<string>();
   for (const entry of picker.options) {
     if (!isRecord(entry)) continue;
@@ -205,10 +207,12 @@ export function parseClaudeModelPicker(input: unknown): ClaudeModelPickerConfig 
     if (slug === '' || seen.has(slug)) continue;
     seen.add(slug);
     models.push(slug);
+    if (typeof entry.label === 'string') labels.set(slug, entry.label);
   }
   if (models.length === 0) return null;
   return {
     models,
+    ...(labels.size ? { labels } : {}),
     replaceBuiltInOptions: picker.replaceBuiltInOptions === true,
   };
 }
@@ -535,6 +539,7 @@ export async function detectModelsViaEndpoint(
  */
 export async function detectClaudeModels(
   options: {
+    onModelLabel?: (slug: string, label: string) => void;
     env?: NodeJS.ProcessEnv;
     /** Botmux-owned --settings overlay; env still carries the effective merge. */
     settingsEnv?: NodeJS.ProcessEnv;
@@ -566,7 +571,11 @@ export async function detectClaudeModels(
     // 不能让宿主 settings.json 的 modelPicker、capabilities 或官方磁盘目录污染网关 bot。
     // base URL 仅来自用户自己的 settings.json 时不设限——那正是「本机 CLI」。
     const picker = !hasExplicitBaseOverride && snapshot ? snapshot.picker : null;
-    if (picker?.replaceBuiltInOptions) return picker.models;
+    if (picker?.replaceBuiltInOptions) {
+      // Never borrow labels from the host for gateway or appended catalogues.
+      picker.labels?.forEach((label, slug) => options.onModelLabel?.(slug, label));
+      return picker.models;
+    }
 
     // 叠层顺序与 CLI 启动一致：继承 env < 用户 settings.json env < botmux --settings overlay。
     const endpointEnv: NodeJS.ProcessEnv = {

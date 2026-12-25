@@ -262,6 +262,8 @@ export interface CliLaunchResolution {
 /** Options for {@link CliAdapter.detectModels}. */
 export interface CliModelDetectionOptions {
   readonly dshProfile?: string;
+  /** Publish only labels from the same provider snapshot as the returned IDs. */
+  readonly onModelLabel?: (slug: string, label: string) => void;
   /** Effective process environment after inheritance and configured overlays. */
   env?: NodeJS.ProcessEnv;
   /** Botmux-owned global/Bot overlay promoted through Claude's --settings. */
