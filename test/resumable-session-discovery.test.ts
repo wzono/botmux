@@ -242,6 +242,15 @@ describe('discoverClaudeFamilySessions (Claude-family / Genius)', () => {
     expect(out[0]).toMatchObject({ cliSessionId: 'fmt-bare-title-1', title: '继续看一下这个 PR' });
   });
 
+  it('titles an envelope-less bare follow-up without the <botmux_response_style> block', async () => {
+    writeSession('-root-fmt', 'style-bare-title-1', [
+      { type: 'user', cwd: '/root/fmt', message: { role: 'user', content: '继续看一下这个 PR\n\n<botmux_response_style>内部回复结构规则</botmux_response_style>' } },
+    ]);
+    const out = await discoverClaudeFamilySessions(dataDir, 10);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ cliSessionId: 'style-bare-title-1', title: '继续看一下这个 PR' });
+  });
+
   it('drops slimmed follow-up shapes led by <botmux_reminder> + <message_location /> or cross-chat <cross_chat_reply_hint>', async () => {
     writeSession('-root-slim', 'slim-send-1', [
       { type: 'user', cwd: '/root/slim', message: { role: 'user', content: '<botmux_reminder>需要回复的请求，结束前必须用 botmux send 发结论。</botmux_reminder>\n\n<message_location message_id="om_1" placement="chat" />\n\n<user_message>\n继续\n</user_message>' } },
