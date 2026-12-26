@@ -457,6 +457,10 @@ export interface DaemonSession {
    * (core/session-turn-queue.ts), not a field here. */
   queuedActivationTailReleaseRetryTimer?: ReturnType<typeof setTimeout>;
   repoCardMessageId?: string;    // message_id of the repo selection card — for withdrawal
+  /** Visible repository choices on the current confirmation card, in order.
+   * Numeric `/repo N` uses these in confirmation mode. Updated only after
+   * the replacement card becomes authoritative; in-memory only. */
+  topicStartRepoChoices?: Array<import('../services/project-scanner.js').ProjectInfo>;
   /**
    * Repo-select card message ids already consumed by a successful pending→worker
    * transition (or an explicit mid-session card switch). Stale clicks on these
@@ -479,6 +483,13 @@ export interface DaemonSession {
     rebuild?: { repo: string; branch: string };
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
+  /** In-memory cancellation state for a pending pre-worker opening request
+   *  stopped during `worktreeCreating` / `pendingRepoCommitInFlight`. */
+  pendingOpeningStop?: import('./pending-opening-stop.js').PendingOpeningStopState;
+  /** Per-stop pre-admission receipts preserved across clearing `pendingOpeningStop`
+   *  when the commit settles or takeover clears pendingRepo before blocked stop
+   *  handlers acquire admission. */
+  pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt[];
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** First admission time of the pending opening/coalesced follow-up batch.
    *  In-memory only; restored legacy buffers without a stamp report null oldest. */

@@ -116,6 +116,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Finite numeric guard for persisted timestamps. JSON exponent overflow such
+ *  as `1e400` parses to Infinity, which a bare `typeof === 'number'` check would
+ *  accept; a later rewrite then serializes Infinity as `null` and corrupts the
+ *  entry. Reject non-finite values at the shape gate (fail-closed). */
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 /** Runtime shape guard for one persisted result. The strict lookup must not read
  *  a `null` / malformed / invalid-status entry as a usable terminal — nor fold it
  *  into "absent". Present-but-malformed → THROWS (fail-closed).
@@ -132,9 +140,9 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
   if (!isPlainObject(value)) return false;
   const status = value.status;
   if (status !== 'pending' && status !== 'completed' && status !== 'failed' && status !== 'interrupted') return false;
-  if (typeof value.createdAt !== 'number') return false;
+  if (!isFiniteNumber(value.createdAt)) return false;
   if (status === 'failed') {
-    if (typeof value.failedAt !== 'number') return false;
+    if (!isFiniteNumber(value.failedAt)) return false;
     if (value.reason === 'dispatch_unknown') {
       if (value.errorCode !== 'no_output') return false;
       if (value.terminalErrorCode !== undefined) return false;
@@ -145,8 +153,8 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
       return false;
     }
   }
-  if (status === 'completed' && typeof value.completedAt !== 'number') return false;
-  if (status === 'interrupted' && typeof value.interruptedAt !== 'number') return false;
+  if (status === 'completed' && !isFiniteNumber(value.completedAt)) return false;
+  if (status === 'interrupted' && !isFiniteNumber(value.interruptedAt)) return false;
   // steerParkedBy only makes sense on a parked-pending steer member; a present
   // non-string/empty value is a corrupt marker (fail-closed, like the fields
   // above), and it must never ride a terminal record.
@@ -196,12 +204,22 @@ function loadStrict(sessionId: string): AsyncTriggerFile {
   return { ownerLarkAppId: data.ownerLarkAppId, latestTriggerId: data.latestTriggerId, results: data.results ?? {} };
 }
 
-function save(sessionId: string, file: AsyncTriggerFile): void {
+/** A well-formed file can still hold a malformed entry; writers must fail
+ *  closed (throw → caller logs / propagates) instead of rewriting it. */
+function assertWritableEntry(sessionId: string, triggerId: string, prev: unknown): void {
+  if (prev !== undefined && !isValidPersistedResult(prev)) {
+    throw new Error(`corrupt async-trigger result (invalid shape) for ${sessionId}/${triggerId}`);
+  }
+}
+
+function save(sessionId: string, file: AsyncTriggerFile): boolean {
   ensureDir();
   try {
     atomicWriteFileSync(getFilePath(sessionId), JSON.stringify(file, null, 2), { followTargetSymlink: false });
+    return true;
   } catch (err) {
     logger.debug(`Failed to persist async trigger results for ${sessionId}: ${err}`);
+    return false;
   }
 }
 
@@ -314,6 +332,7 @@ export function recordCompleted(
       const file = loadStrict(sessionId);
       if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
       const prev = file.results[triggerId];
+      assertWritableEntry(sessionId, triggerId, prev);
       // An acknowledged explicit interrupt is the caller-selected terminal
       // boundary. A late transcript final may have been emitted concurrently
       // with Ctrl+C, but must not rewrite the externally observed cancellation.
@@ -329,8 +348,9 @@ export function recordCompleted(
         ...(usage ? { usage } : {}),
       };
       if (!file.latestTriggerId) file.latestTriggerId = triggerId;
-      save(sessionId, file);
-      if (!wasTerminal && file.ownerLarkAppId) {
+      // Only notify once the terminal state is actually persisted.
+      const saved = save(sessionId, file);
+      if (saved && !wasTerminal && file.ownerLarkAppId) {
         transition = {
           ownerLarkAppId: file.ownerLarkAppId,
           sessionId,
@@ -441,6 +461,7 @@ export function recordCompletedStrict(
     if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) throw new Error('async_trigger_owner_mismatch');
     if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if ((prev?.absorbedIntoTurnId || (prev?.status === 'completed' && prev.absorbedTurnIds))
       && gatewayMergedTurnsEnabled()) return 'terminal' as const;
     // An acknowledged explicit interrupt is the caller-selected terminal
@@ -540,6 +561,7 @@ export function recordSteerParked(
       const file = loadStrict(sessionId);
       if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
       const prev = file.results[triggerId];
+      assertWritableEntry(sessionId, triggerId, prev);
       if (prev && prev.status !== 'pending') return;
       if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
       file.results[triggerId] = {
@@ -589,6 +611,7 @@ export function supersedePendingTriggerByCompletedSuccessorStrict(
     }
     const predecessor = file.results[predecessorTriggerId];
     const successor = file.results[successorTriggerId];
+    assertWritableEntry(sessionId, predecessorTriggerId, predecessor);
     if (!isValidPersistedResult(successor) || successor.status !== 'completed') return 'successor_not_completed' as const;
     if (predecessor?.status === 'failed'
       && predecessor.reason === 'turn_terminal'
@@ -668,6 +691,7 @@ export function recordFailedStrict(
       throw new Error(`recordFailedStrict owner mismatch: file owned by ${file.ownerLarkAppId}, caller ${ownerLarkAppId}`);
     }
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if (prev?.status === 'completed') return 'already_completed' as const; // completed is stronger — keep it
     if (prev?.status === 'interrupted') return 'written_failed' as const;
     // An explicit worker terminal is stronger than a later worker-exit
@@ -727,6 +751,7 @@ export function recordTerminalFailureStrict(
       throw new Error(`recordTerminalFailureStrict owner mismatch: file owned by ${file.ownerLarkAppId}, caller ${ownerLarkAppId}`);
     }
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if (prev?.status === 'completed') return 'already_completed' as const;
     if (prev?.status === 'interrupted') return 'written_failed' as const;
     const alreadyFailed = prev?.status === 'failed';
@@ -819,6 +844,7 @@ export function recordInterruptedStrict(
       throw new Error(`recordInterruptedStrict owner mismatch: file owned by ${file.ownerLarkAppId}, caller ${ownerLarkAppId}`);
     }
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if (prev?.status === 'completed') return 'already_completed' as const;
     if (prev?.status === 'interrupted') return 'written_failed' as const;
     const wasTerminal = isTerminalStatus(prev?.status);
