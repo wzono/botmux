@@ -3563,6 +3563,77 @@ describe('/rename production routing — must not pre-create a session (review P
     }
   });
 
+  it.each([
+    ['codex', 'thread', undefined],
+    ['codex', 'chat', undefined],
+    ['claude-code', 'thread', undefined],
+    ['codex-app', 'thread', 'om_reply_anchor'],
+    ['antigravity', 'thread', 'om_reply_anchor'],
+  ] as const)('new topic: includes the original Lark message location in the %s %s opening', async (cliId, scope, replyAnchorMessageId) => {
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId,
+      allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp',
+      replyDelivery: 'send',
+    });
+    bot.resolvedAllowedUsers = [OWNER];
+    const messageId = 'om_first_question';
+    const anchor = scope === 'thread' ? messageId : CHAT;
+
+    await handleNewTopic(makeEventData(messageId, '第一条问题'), {
+      ...makeCtx(anchor, messageId), scope, replyAnchorMessageId,
+    });
+
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    const [, opening, admission] = mocks.forkWorker.mock.calls[0]!;
+    expect(admission).toMatchObject({ turnId: replyAnchorMessageId ?? messageId });
+    const root = scope === 'thread' ? ` root_message_id="${messageId}"` : '';
+    const dispatch = replyAnchorMessageId ? ` dispatch_turn_id="${replyAnchorMessageId}"` : '';
+    const location = `<message_location message_id="${messageId}"${dispatch} placement="${scope}"${root} />`;
+    expect(opening.content.split('<user_message>')[0].match(/<message_location[^>]+>/)?.[0]).toBe(location);
+    if (cliId === 'codex-app') {
+      expect(opening.codexAppInput?.text).toBe('第一条问题');
+      expect(opening.codexAppInput?.additionalContext?.botmux_messageLocation).toEqual({
+        kind: 'untrusted', value: location,
+      });
+    }
+  });
+
+  it.each([
+    ['main-timeline quote', 'om_quoted_message', 'om_quoted_message', false, 'chat', undefined],
+    ['chat substitute anchor', undefined, 'om_first_question', false, 'chat', undefined],
+    ['real topic folded into chat', 'om_topic_root', 'om_topic_root', true, 'thread', 'om_topic_root'],
+  ] as const)('new topic: derives chat-scope location from thread_id (%s)', async (
+    _name, eventRootId, replyRootId, hasThreadId, placement, expectedRoot,
+  ) => {
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp',
+      replyDelivery: 'send',
+    });
+    bot.resolvedAllowedUsers = [OWNER];
+    const messageId = 'om_first_question';
+    const data = makeEventData(messageId, '第一条问题', eventRootId);
+    if (hasThreadId) data.message.thread_id = 'omt_topic';
+
+    await handleNewTopic(data, {
+      ...makeCtx(CHAT, messageId),
+      scope: 'chat',
+      ...(replyRootId ? { replyRootId } : {}),
+    });
+
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    const [, opening] = mocks.forkWorker.mock.calls[0]!;
+    const root = expectedRoot ? ` root_message_id="${expectedRoot}"` : '';
+    const location = `<message_location message_id="${messageId}" placement="${placement}"${root} />`;
+    expect(opening.content.split('<user_message>')[0].match(/<message_location[^>]+>/)?.[0]).toBe(location);
+  });
+
   it('R6-B1: a plain-human Codex App NEW TOPIC freezes steer authorization onto the opening fork payload', async () => {
     // Production wiring: the MAIN new-topic entry (handleNewTopicAdmitted), NOT
     // the handleThreadReply safety-net. A pinned-workingDir codex-app bot forks
@@ -5773,6 +5844,73 @@ describe('document comment canonical ownership and single-flight delivery', () =
     expect(ds.session.docCommentTargets).toHaveProperty('reply-projection');
     expect(getDocSubscription(config.session.dataDir, APP, fileToken)?.pendingDocCommentDeliveries).toBeUndefined();
     removeDocSubscription(config.session.dataDir, APP, fileToken);
+  });
+
+  it('uses Drive-compatible receivedReactionEmoji and silentTurnReactions on document comment admission', async () => {
+    const fileToken = `doc-reaction-cfg-${Date.now()}`;
+    const sub = docSub(fileToken);
+    const ds = seedThreadSession(sub.sessionAnchor, 'reaction config');
+    const send = vi.fn();
+    ds.worker = { killed: false, send } as any;
+    bindSubToSession(sub, ds);
+
+    const docCommentMod = await import('../src/im/lark/doc-comment.js');
+    const addSpy = vi.spyOn(docCommentMod, 'addCommentReactionChecked')
+      .mockResolvedValue({ ok: true, reactionId: 'r-1', identity: 'tenant' });
+    const botCfg = getBot(APP).config;
+    const prevReceived = botCfg.receivedReactionEmoji;
+    const prevSilent = botCfg.silentTurnReactions;
+    try {
+      botCfg.receivedReactionEmoji = undefined;
+      botCfg.silentTurnReactions = false;
+      await expect(handleDocComment(docCtx(sub, 'default-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-default-emoji', 'reply-default-emoji', 'Typing',
+      );
+      expect(ds.session.docCommentTargets?.['reply-default-emoji']?.reactionType).toBe('Typing');
+
+      botCfg.receivedReactionEmoji = 'THINKING';
+      await expect(handleDocComment(docCtx(sub, 'custom-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-custom-emoji', 'reply-custom-emoji', 'THINKING',
+      );
+      expect(ds.session.docCommentTargets?.['reply-custom-emoji']?.reactionType).toBe('THINKING');
+
+      botCfg.receivedReactionEmoji = 'GoGoGo';
+      await expect(handleDocComment(docCtx(sub, 'im-only-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-im-only-emoji', 'reply-im-only-emoji', 'Typing',
+      );
+      expect(ds.session.docCommentTargets?.['reply-im-only-emoji']?.reactionType).toBe('Typing');
+
+      botCfg.receivedReactionEmoji = 'THINKING';
+      addSpy.mockResolvedValueOnce({ ok: false });
+      await expect(handleDocComment(docCtx(sub, 'unknown-add-result'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-unknown-add-result', 'reply-unknown-add-result', 'THINKING',
+      );
+      // A failed/unknown add may have committed server-side; keep the type for idempotent cleanup.
+      expect(ds.session.docCommentTargets?.['reply-unknown-add-result']?.reactionType).toBe('THINKING');
+
+      addSpy.mockResolvedValueOnce({ ok: true, identity: 'user', identityUncertain: true });
+      await expect(handleDocComment(docCtx(sub, 'ambiguous-identity'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-ambiguous-identity', 'reply-ambiguous-identity', 'THINKING',
+      );
+      // The tenant attempt may have committed too; omit the identity so cleanup tries both principals.
+      expect(ds.session.docCommentTargets?.['reply-ambiguous-identity']?.reactionIdentity).toBeUndefined();
+
+      addSpy.mockClear();
+      botCfg.silentTurnReactions = true;
+      await expect(handleDocComment(docCtx(sub, 'silent-emoji'))).resolves.toBe(true);
+      expect(addSpy).not.toHaveBeenCalled();
+      expect(ds.session.docCommentTargets?.['reply-silent-emoji']?.reactionType).toBe('');
+    } finally {
+      botCfg.receivedReactionEmoji = prevReceived;
+      botCfg.silentTurnReactions = prevSilent;
+      addSpy.mockRestore();
+      removeDocSubscription(config.session.dataDir, APP, fileToken);
+    }
   });
 
   it('keeps the comment retryable when worker admission rejects the fork', async () => {

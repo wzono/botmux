@@ -20,7 +20,6 @@
  * 那枚 cookie 只证明「机器跳板」，用户权限是 `X-Botmux-Role`，不能被重新解读成
  * 本机 owner。
  */
-import type { IncomingMessage } from 'node:http';
 import type { DashboardAuthIdentity } from './h5-auth.js';
 import type { TerminalDashboardActor } from './terminal-control.js';
 import { decideDashboardAuth, decideWorkbenchH5Auth, type AuthDecision } from './auth.js';
@@ -494,7 +493,7 @@ export function resolveDashboardRequestGate(input: {
   const decision = turnsRead && !managementCredential
     ? { kind: 'deny401' as const }
     : isDashboardCoManager(input.identity) && input.method === 'GET'
-      && /^\/api\/sessions\/[^/]+\/(?:history(?:\/reactions|\/[^/]+\/merge-forward)?|media\/[^/]+\/[^/]+)$/.test(input.pathname)
+      && /^\/api\/sessions\/[^/]+\/(?:history(?:\/(?:reactions|cards)|\/[^/]+\/merge-forward)?|members|media\/[^/]+\/[^/]+)$/.test(input.pathname)
     ? { kind: 'allow' as const }
     : workbenchOnlyIdentity
     ? decideWorkbenchH5Auth({ method: input.method, pathname: input.pathname })
@@ -518,9 +517,4 @@ export function resolveDashboardRequestGate(input: {
     });
   const allowOwnerActor = managementCredential && (!input.identity || legacyAuthed);
   return { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, presentedToken, decision };
-}
-
-/** 便于把 `IncomingMessage` 直接喂给上面的纯函数（测试与真实服务共用一条路径）。 */
-export function requestRoleHeader(req: IncomingMessage): string | string[] | undefined {
-  return req.headers['x-botmux-role'];
 }

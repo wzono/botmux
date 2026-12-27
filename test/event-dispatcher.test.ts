@@ -12213,6 +12213,26 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       }
     });
 
+  it.each([false, true])('substituteMode: distinguish direct and dual mentions (dual=%s)', async dual => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
+      enabled: true, targets: [{ openId: 'ou_sub' }],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: dual ? '@_bot @_sub help' : '@_bot help' }),
+      mentions: [
+        { key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } },
+        ...(dual ? [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }] : []),
+      ],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      directGroupBotMention: !dual, substituteTrigger: dual ? expect.anything() : undefined,
+    }));
+  });
+
   it('substituteMode: direct @bot still answers when @target misses keywords', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
       enabled: true, targets: [{ openId: 'ou_sub' }], keywords: ['oncall'],
@@ -12848,6 +12868,26 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
 
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('substituteMode: distinguish direct and dual mentions (dual=%s)', async dual => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], substituteMode: {
+      enabled: true, targets: [{ openId: 'ou_sub' }],
+    } });
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, content: JSON.stringify({ text: dual ? '@_bot @_sub help' : '@_bot help' }),
+      mentions: [
+        { key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } },
+        ...(dual ? [{ key: '@_sub', name: 'Sub Person', id: { open_id: 'ou_sub' } }] : []),
+      ],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      directGroupBotMention: !dual, substituteTrigger: dual ? expect.anything() : undefined,
+    }));
   });
 
   it('substituteMode: direct @bot still answers in a blocklisted chat (R5)', async () => {
@@ -18578,6 +18618,31 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     expect(first).toEqual({ card: { type: 'raw', data: { type: 'toggled' } } });
     expect(second).toEqual({ card: { type: 'raw', data: { type: 'toggled' } } });
     expect(handlers.handleCardAction).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not collapse different task-board rows or searches without an event_id', async () => {
+    const releases: Array<() => void> = [];
+    handlers.handleCardAction.mockImplementation(() => new Promise(resolve => {
+      releases.push(() => resolve({ toast: { type: 'success', content: 'ok' } }));
+    }));
+    const event = (seq: number, query?: string) => ({
+      action: {
+        value: { action: 'board_card_task_board_interact', card: 'task_board', kind: query === undefined ? 'detail' : 'search', seq },
+        ...(query === undefined ? {} : { form_value: { board_task_query: query } }),
+      },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_task_board_dedupe' },
+    });
+
+    const pending = [
+      capturedHandlers['card.action.trigger'](event(1)),
+      capturedHandlers['card.action.trigger'](event(2)),
+      capturedHandlers['card.action.trigger'](event(1, 'first')),
+      capturedHandlers['card.action.trigger'](event(1, 'second')),
+    ];
+    expect(handlers.handleCardAction).toHaveBeenCalledTimes(4);
+    releases.forEach(release => release());
+    await Promise.all(pending);
   });
 
   // codex slice-1 blocker #2: dash_sessions_page only differs by `page`. If
@@ -25687,5 +25752,62 @@ describe('im.message.receive_v1 — cross-chat follow keys on Lark thread placem
     expect(contexts).toHaveLength(1);
     expect(contexts[0].crossChatThreadFollowUp).toBeUndefined();
     expect(contexts[0].chatId ?? TASK_CHAT).toBe(TASK_CHAT);
+  });
+});
+
+describe('application.bot.menu_v6 event wiring', () => {
+  async function flushMenuWork() {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+
+  it('parses and forwards menu clicks after ACK and dedupes redelivered event_ids', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleBotMenu = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleBotMenu });
+    const payload = {
+      event_id: 'evt-menu-1',
+      event_key: 'botmux.menu.v1.status',
+      timestamp: 123,
+      operator: { operator_id: { open_id: USER_OPEN_ID } },
+    };
+
+    await capturedHandlers['application.bot.menu_v6'](payload);
+    await flushMenuWork();
+    expect(handleBotMenu).toHaveBeenCalledTimes(1);
+    expect(handleBotMenu).toHaveBeenCalledWith(
+      { eventKey: 'botmux.menu.v1.status', operatorOpenId: USER_OPEN_ID, eventId: 'evt-menu-1', timestamp: 123 },
+      MY_APP_ID,
+    );
+
+    await capturedHandlers['application.bot.menu_v6'](payload);
+    await flushMenuWork();
+    expect(handleBotMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores malformed menu payloads without invoking the daemon handler', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleBotMenu = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleBotMenu });
+
+    await capturedHandlers['application.bot.menu_v6']({ event_key: 'botmux.menu.v1.status' });
+    await flushMenuWork();
+    expect(handleBotMenu).not.toHaveBeenCalled();
+  });
+
+  it('isolates handler errors so the long-connection dispatcher keeps running', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleBotMenu = vi.fn(async () => { throw new Error('menu handler failed'); });
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleBotMenu });
+    expect(() => capturedHandlers['application.bot.menu_v6']({
+      event_id: 'evt-menu-error',
+      event_key: 'botmux.menu.v1.status',
+      operator: { operator_id: { open_id: USER_OPEN_ID } },
+    })).not.toThrow();
+    await flushMenuWork();
+    expect(handleBotMenu).toHaveBeenCalledTimes(1);
   });
 });

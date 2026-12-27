@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSessionContentSearch } from '../src/dashboard/session-content-search.js';
+import { createSessionContentSearch, selectContentMatchesForSessions } from '../src/dashboard/session-content-search.js';
 import { projectSessionsForAudience, type SessionBoardAudience } from '../src/dashboard/public-redact.js';
 import type { searchTopics } from '../src/services/topic-search/query.js';
 
@@ -51,11 +51,22 @@ describe('Dashboard content search', () => {
       expect(rows[0]).not.toHaveProperty('snippet');
       const options = f.search.mock.calls[0][1];
       expect([...options.visibleSessionIds!]).toEqual(['s1','s2','s3']);
-      expect(options).toMatchObject({ candidateLimit: 5000,busyTimeoutMs: 250 });
+      expect(options).toMatchObject({ busyTimeoutMs: 250 });
       expect(options).not.toHaveProperty('sessions');
       expect(options).not.toHaveProperty('anchors');
     },
   );
+
+  it('aligns snippets with the selected session order after Top-N truncation', () => {
+    const matches = [
+      { sessionId: 'a', snippet: 'alpha', time: 1 },
+      { sessionId: 'b', snippet: 'beta', time: 2 },
+    ];
+    const selected = [{ sessionId: 'b' }, { sessionId: 'missing' }];
+    expect(selectContentMatchesForSessions(matches, selected)).toEqual([
+      { sessionId: 'b', snippet: 'beta', time: 2 },
+    ]);
+  });
 
   it('passes visible session ids to the query worker so a result beyond global rank 20 is not discarded', async () => {
     const f = fixture();
@@ -100,6 +111,17 @@ describe('Dashboard content search', () => {
     }
     expect(f.search).not.toHaveBeenCalled();
     expect((await f.run('风 险', 'management', [])).contentSearch).toBe('ok');
+  });
+
+  it('does not count quote syntax toward the minimum query length', async () => {
+    const f = fixture();
+    for (const query of ['"a"', '"风"', '""', '" "']) {
+      expect(await f.run(query, 'management', [])).toEqual({ sessions: [], contentMatches: [], contentSearch: 'too_short' });
+    }
+    expect(f.search).not.toHaveBeenCalled();
+    expect((await f.run('"claude code"', 'management', [])).contentSearch).toBe('ok');
+    expect(f.search).toHaveBeenCalledTimes(1);
+    expect(f.search.mock.calls[0][0].query).toBe('"claude code"');
   });
 
   it('accepts an empty query result and ignores topics with no current matching session', async () => {

@@ -14,6 +14,7 @@
  * against a live daemon.
  */
 import { describe, it, beforeAll, afterAll } from './midscene-suite.js';
+import { scenarioSignal } from './scenario-lifecycle.js';
 import type { Browser, Page, BrowserContext } from 'playwright';
 import { PlaywrightAgent } from '@midscene/web/playwright';
 import {
@@ -157,6 +158,31 @@ async function restoreWithRetry(label: string, restore: () => Promise<void>): Pr
   throw lastError;
 }
 
+/**
+ * A page lease ends as soon as an aborted attempt closes its page, while the
+ * daemon-side mode restore may still be running. Chain each mode key across
+ * attempts so a retry cannot set a new mode before that restore has finished.
+ * Different bots and setting kinds keep their independent lanes.
+ */
+const modeOperationTails = new Map<string, Promise<void>>();
+
+async function withSerializedModeOperation<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = modeOperationTails.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate, () => gate);
+  modeOperationTails.set(key, tail);
+  try {
+    await previous;
+    // A cancelled waiter must not perform its set when the predecessor ends.
+    scenarioSignal()?.throwIfAborted();
+    return await run();
+  } finally {
+    release();
+    if (modeOperationTails.get(key) === tail) modeOperationTails.delete(key);
+  }
+}
+
 /** Run `run`, then `restore` even if `run` failed; a restore failure never hides `run`'s error. */
 async function withRestore(run: () => Promise<void>, restore: () => Promise<void>): Promise<void> {
   let failure: unknown;
@@ -207,7 +233,7 @@ async function setDmMode(session: BrowserSession, bot: ChatModeBot, label: strin
   );
 }
 
-async function withDmMode(
+export async function withDmMode(
   session: BrowserSession,
   bot: ChatModeBot,
   mode: 'chat' | 'topic' | 'group',
@@ -217,29 +243,36 @@ async function withDmMode(
   // Before openChat: no other lane may use this bot's DM while its mode differs.
   await holdLeaseForPage(page, dmLeaseKey(bot), 'exclusive');
   await openChat(page, agent, bot);
-  const original = await baselineMode(`dm:${bot}`, async () => {
-    if (localTestDaemonEnabled()) return readDmModeViaDaemon(bot);
-    const [, label] = await sendAndAwaitReply(
-      page,
-      () => typeChatMessage(agent, page, '/reply-mode'),
-      '/reply-mode',
-      /当前私聊会话模式：\s*([a-z-]+)/,
-      MODE_REPLY_MS,
-      () => reopenDm(session, bot),
+  await withSerializedModeOperation(`dm:${bot}`, async () => {
+    const original = await baselineMode(`dm:${bot}`, async () => {
+      if (localTestDaemonEnabled()) return readDmModeViaDaemon(bot);
+      const [, label] = await sendAndAwaitReply(
+        page,
+        () => typeChatMessage(agent, page, '/reply-mode'),
+        '/reply-mode',
+        /当前私聊会话模式：\s*([a-z-]+)/,
+        MODE_REPLY_MS,
+        () => reopenDm(session, bot),
+      );
+      return label;
+    });
+    await withRestore(async () => {
+      // The daemon may accept the mode even when its UI confirmation never
+      // renders. Keep the initial set inside the restore scope too: otherwise a
+      // missed confirmation leaks this mode into every later case on the lane.
+      await setDmMode(session, bot, mode);
+      await run();
+    }, () =>
+      restoreWithRetry(`${bot} DM mode ${original}`, async () => {
+        if (localTestDaemonEnabled()) {
+          await restoreDmModeViaDaemon(bot, original);
+          return;
+        }
+        await reopenDm(session, bot);
+        await setDmMode(session, bot, original);
+      }),
     );
-    return label;
   });
-  await setDmMode(session, bot, mode);
-  await withRestore(run, () =>
-    restoreWithRetry(`${bot} DM mode ${original}`, async () => {
-      if (localTestDaemonEnabled()) {
-        await restoreDmModeViaDaemon(bot, original);
-        return;
-      }
-      await reopenDm(session, bot);
-      await setDmMode(session, bot, original);
-    }),
-  );
 }
 
 /** chat: replies inline in the DM, and every DM message shares one session. */
@@ -304,23 +337,108 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
   });
 }
 
+/** Midscene's bounded wait rejects with a `waitFor timeout:` message. */
+function isVisionWaitTimeout(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    const message = current instanceof Error ? current.message : String(current);
+    if (/waitFor\s+timeout/i.test(message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/** Total budget for opening the DM-born group: the original card-wait window. */
+export const SESSION_GROUP_CARD_WAIT_MS = 90_000;
+
 /**
  * Open the session group the DM just created. The bot quote-replies the DM
  * with a group card; a group created seconds ago is often not searchable yet,
  * so the card is tried before the chat list.
  */
-async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
-  try {
-    await agent.aiWaitFor(
-      `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`,
-      { timeoutMs: 90_000, checkIntervalMs: 5_000 },
-    );
+export async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
+  const opened = `右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`;
+  const cardPrompt = `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`;
+  // The bot creates the group and posts the receipt asynchronously after Enter
+  // (typeChatMessage only waits 1s). Poll the real link role for the whole
+  // shared budget so a late card is still clicked; coordinate with the vision
+  // detector in bounded slices, which also covers the plain-text applink receipt
+  // sent when share_chat is rejected (that receipt has no group-name link).
+  // Every click/confirmation is capped by the same deadline.
+  const CLICK_TIMEOUT_MS = 10_000;
+  const TITLE_TIMEOUT_MS = 20_000;
+  const POLL_INTERVAL_MS = 3_000;
+  const VISION_SLICE_MS = 10_000;
+  const deadline = Date.now() + SESSION_GROUP_CARD_WAIT_MS;
+  const links = page.getByRole('link', { name: groupName, exact: false });
+
+  const tryOpenViaLink = async (): Promise<'opened' | 'present-failed' | 'absent'> => {
+    const linkCount = await links.count().catch(() => 0);
+    let sawVisibleLink = false;
+    for (let i = linkCount - 1; i >= 0; i--) {
+      if (Date.now() >= deadline) break;
+      const link = links.nth(i);
+      if (!(await link.isVisible().catch(() => false))) continue;
+      sawVisibleLink = true;
+      const clickMs = Math.min(CLICK_TIMEOUT_MS, deadline - Date.now());
+      if (clickMs <= 0) break;
+      try {
+        await link.click({ timeout: clickMs });
+        const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+        if (confirmMs <= 0) return 'present-failed';
+        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+        return 'opened';
+      } catch {
+        // Try the previous visible link, then use the vision fallbacks below.
+      }
+    }
+    return sawVisibleLink ? 'present-failed' : 'absent';
+  };
+
+  const clickViaVision = async (): Promise<void> => {
+    if (deadline - Date.now() <= 0) {
+      throw new Error('card deadline expired before the vision click');
+    }
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
-    await agent.aiWaitFor(`右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`, {
-      timeoutMs: 20_000,
-      checkIntervalMs: 3_000,
-    });
-    return;
+    const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+    if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
+    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+  };
+
+  const waitViaVision = async (timeoutMs: number): Promise<void> => {
+    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: 5_000 });
+  };
+
+  try {
+    while (Date.now() < deadline) {
+      const dom = await tryOpenViaLink();
+      if (dom === 'opened') return;
+      if (dom === 'present-failed') {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await waitViaVision(remaining);
+        await clickViaVision();
+        return;
+      }
+      // No group-name link yet. Give vision a bounded slice for the text
+      // receipt; a timeout means keep polling the DOM for a late card.
+      const remaining = deadline - Date.now();
+      const sliceMs = Math.min(VISION_SLICE_MS, remaining);
+      try {
+        await waitViaVision(sliceMs);
+      } catch (error) {
+        // Only a detection timeout is worth another DOM poll. Fatal errors
+        // (auth/model failure) must fall through to search instead of spinning.
+        if (!isVisionWaitTimeout(error)) throw error;
+        const waitMs = Math.min(POLL_INTERVAL_MS, deadline - Date.now());
+        if (waitMs > 0) await page.waitForTimeout(waitMs);
+        continue;
+      }
+      if ((await tryOpenViaLink()) === 'opened') return;
+      if (deadline - Date.now() <= 0) break;
+      await clickViaVision();
+      return;
+    }
   } catch (error) {
     console.warn(`[chat-modes] Session group card did not open the group: ${(error as Error).message}`);
   }
@@ -402,7 +520,7 @@ async function backToGroup(session: BrowserSession): Promise<void> {
 }
 
 /** Set a per-group mode for `bot`, run, then put the previous mode back. */
-async function withGroupSetting(
+export async function withGroupSetting(
   session: BrowserSession,
   bot: ChatModeBot,
   kind: keyof typeof GROUP_SETTINGS,
@@ -432,26 +550,33 @@ async function withGroupSetting(
     );
     return label;
   };
-  const restoreViaChat = async (): Promise<void> => {
-    await backToGroup(session);
-    await set(original);
-  };
-  const original = await baselineMode(`${kind}:${bot}`, async () => {
-    if (localTestDaemonEnabled()) {
-      return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
-    }
-    return readViaChat();
-  });
-  await set(mode);
-  await withRestore(run, () =>
-    restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
+  await withSerializedModeOperation(`${kind}:${bot}`, async () => {
+    const original = await baselineMode(`${kind}:${bot}`, async () => {
       if (localTestDaemonEnabled()) {
-        await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
-        return;
+        return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
       }
-      await restoreViaChat();
-    }),
-  );
+      return readViaChat();
+    });
+    const restoreViaChat = async (): Promise<void> => {
+      await backToGroup(session);
+      await set(original);
+    };
+    await withRestore(async () => {
+      // A mode command can land on the daemon while its reply is missing from a
+      // stale view. Restore even when that observation throws, or later cases
+      // inherit the mode and wait for replies in the wrong chat/topic view.
+      await set(mode);
+      await run();
+    }, () =>
+      restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
+        if (localTestDaemonEnabled()) {
+          await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
+          return;
+        }
+        await restoreViaChat();
+      }),
+    );
+  });
 }
 
 function resetGroupSession(session: BrowserSession, bot: ChatModeBot): Promise<void> {

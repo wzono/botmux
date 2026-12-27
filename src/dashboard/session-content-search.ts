@@ -1,4 +1,5 @@
 import type { searchTopics, TopicSearchOptions } from '../services/topic-search/query.js';
+import { parseQueryTerms } from '../services/topic-search/query-terms.js';
 import type { SessionBoardAudience } from './public-redact.js';
 
 const WARN_INTERVAL_MS = 10 * 60_000;
@@ -13,6 +14,20 @@ export interface ContentSearchResult<T> {
   sessions: T[];
   contentMatches: ContentMatch[];
   contentSearch: 'ok' | 'not_allowed' | 'too_short' | 'unavailable';
+}
+
+/** Keep snippet rows aligned with the sessions selected by Top-N projection. */
+export function selectContentMatchesForSessions<T extends { sessionId: string }>(
+  matches: readonly ContentMatch[],
+  sessions: readonly T[],
+): ContentMatch[] {
+  const byId = new Map(matches.map(match => [match.sessionId, match]));
+  const selected: ContentMatch[] = [];
+  for (const session of sessions) {
+    const match = byId.get(session.sessionId);
+    if (match) selected.push(match);
+  }
+  return selected;
 }
 interface ContentSearchDependencies {
   search(request: Parameters<typeof searchTopics>[1], options: TopicSearchOptions): ReturnType<typeof searchTopics> | Promise<ReturnType<typeof searchTopics>>;
@@ -30,11 +45,14 @@ export function createSessionContentSearch(deps: ContentSearchDependencies) {
       sessions: [], contentMatches: [], contentSearch,
     });
     if (audience === 'anonymous') return empty('not_allowed');
-    if (Array.from(query.replace(/\s/g, '')).length < 2) return empty('too_short');
+    // Quote punctuation is syntax, not searchable content; count parsed terms.
+    const searchableLength = parseQueryTerms(query)
+      .reduce((length, term) => length + Array.from(term.replace(/\s+/gu, '')).length, 0);
+    if (searchableLength < 2) return empty('too_short');
     try {
       const byId = new Map(rows.map(row => [row.sessionId, row]));
       const result = await deps.search({ query, limit: 20, hits: 1 }, {
-        visibleSessionIds: new Set(byId.keys()), candidateLimit: 5_000, busyTimeoutMs: READ_BUSY_TIMEOUT_MS,
+        visibleSessionIds: new Set(byId.keys()), busyTimeoutMs: READ_BUSY_TIMEOUT_MS,
       });
       const sessions: T[] = [];
       const contentMatches: ContentMatch[] = [];
