@@ -18,6 +18,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const mockCreateChat = vi.fn();
+const mockCreateChatWithUuid = vi.fn();
 const mockTransferChatOwner = vi.fn();
 const mockGetChatOwner = vi.fn();
 const mockGetChatShareLink = vi.fn();
@@ -28,6 +29,7 @@ const mockAddChatManagers = vi.fn();
 const mockGetChatBotCount = vi.fn();
 vi.mock('../src/services/groups-store.js', () => ({
   createChat: (...args: any[]) => mockCreateChat(...args),
+  createChatWithUuid: (...args: any[]) => mockCreateChatWithUuid(...args),
   transferChatOwner: (...args: any[]) => mockTransferChatOwner(...args),
   getChatOwner: (...args: any[]) => mockGetChatOwner(...args),
   getChatShareLink: (...args: any[]) => mockGetChatShareLink(...args),
@@ -80,7 +82,7 @@ import { join } from 'node:path';
 import { createGroupWithBots, transferGroupOwner } from '../src/services/group-creator.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
 import { isStewardSilentJoin } from '../src/services/steward-auto-join.js';
-import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { config } from '../src/config.js';
 
 const CREATOR = 'cli_creator_app';
@@ -90,6 +92,7 @@ const USER_OPEN_ID = 'ou_user_alice';
 describe('createGroupWithBots', () => {
   beforeEach(() => {
     mockCreateChat.mockReset();
+    mockCreateChatWithUuid.mockReset();
     mockTransferChatOwner.mockReset();
     mockGetChatOwner.mockReset();
     mockGetChatShareLink.mockReset();
@@ -115,6 +118,22 @@ describe('createGroupWithBots', () => {
     mockAddBotToChat.mockImplementation(async (_app: string, _chatId: string, ids: string[]) =>
       ids.map(id => ({ id, ok: true })),
     );
+  });
+
+  it('forwards an explicit creation UUID to the idempotent Lark entry point', async () => {
+    mockCreateChatWithUuid.mockResolvedValue({ chatId: 'oc_idempotent', invalidBotIds: [], invalidUserIds: [] });
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [],
+      userOpenIds: [USER_OPEN_ID],
+      createUuid: 'vc_stable_create_key',
+    });
+    expect(mockCreateChatWithUuid).toHaveBeenCalledWith(CREATOR, expect.objectContaining({
+      uuid: 'vc_stable_create_key',
+      userIds: [USER_OPEN_ID],
+    }));
+    expect(mockCreateChat).not.toHaveBeenCalled();
+    expect(result.chatId).toBe('oc_idempotent');
   });
 
   describe('post-invite membership read-back', () => {
@@ -1125,7 +1144,8 @@ describe('createGroupWithBots', () => {
         stewardBot({ enabled: true, chatId: 'oc_steward_home' }),
       ]);
       writeBotAdminUnions(config.session.dataDir, STEWARD, {
-        fingerprint: adminListFingerprint(STEWARD_ADMINS), admins: ['on_alice'], exact: true, owner: 'on_alice', updatedAt: 1,
+        fingerprint: adminListFingerprint(STEWARD_ADMINS), admins: ['on_alice'], exact: true,
+        owner: 'on_alice', ownerOpenId: 'ou_alice', ownerConfigFingerprint: adminOwnerConfigFingerprint(), updatedAt: 1,
       });
       mockResolveUnionIdStrict.mockReset().mockImplementation(async (_app: string, openId: string) =>
         (openId === USER_OPEN_ID ? { status: 'resolved', unionId: 'on_alice' } : { status: 'unavailable' }));

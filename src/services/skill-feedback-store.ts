@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { resolveSafeFeedbackPaths } from './feedback-sqlite-paths.js';
 import { openDatabaseSync, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
 import { FEEDBACK_SQLITE_SCHEMA_VERSION } from './feedback-tables.js';
+import { containsFeedbackElement } from '../im/lark/skill-feedback-card.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 import { normalizeFeedbackPolicy, type FeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination, type FrozenWebhookDestination } from './feedback-outbox.js';
@@ -242,45 +242,6 @@ function safeRollback(db: DatabaseSyncLike): void {
   }
 }
 
-/** Validate and normalize the feedback data directory and verify that neither
- *  the main SQLite database nor its companion WAL/SHM/journal files are
- *  symlinks or non-regular files before SQLite opens them. */
-function resolveSafeFeedbackPaths(dataDir: string): { dataDir: string; dbPath: string } {
-  if (typeof dataDir !== 'string' || !dataDir.trim() || dataDir.includes('\0')) {
-    throw new Error('skill_feedback_unsafe_path');
-  }
-  try {
-    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code !== 'EEXIST' && code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
-  }
-  let dirStat;
-  try {
-    dirStat = statSync(dataDir);
-  } catch {
-    throw new Error('skill_feedback_unsafe_path');
-  }
-  if (!dirStat.isDirectory()) {
-    throw new Error('skill_feedback_unsafe_path');
-  }
-  const resolvedDir = realpathSync(dataDir);
-  const dbPath = join(resolvedDir, 'botmux-feedback.sqlite');
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    const candidate = `${dbPath}${suffix}`;
-    try {
-      const st = lstatSync(candidate);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error('skill_feedback_unsafe_path');
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-      throw error;
-    }
-  }
-  return { dataDir: resolvedDir, dbPath };
-}
-
 /** Persist only the structural card tail needed to rebuild feedback state. */
 function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   if (!baseCard || typeof baseCard !== 'object') return undefined;
@@ -288,7 +249,7 @@ function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Re
   if (!body || typeof body !== 'object') return undefined;
   const elements = (body as { elements?: unknown }).elements;
   if (!Array.isArray(elements)) return undefined;
-  const feedbackIndex = elements.findIndex((element: any) => element?.element_id === 'botmux_feedback');
+  const feedbackIndex = elements.findIndex((element: any) => containsFeedbackElement(element));
   if (feedbackIndex < 0) return undefined;
   // The platform already owns the answer body. Clone only the outer shell and
   // the feedback tail so large answer elements are never duplicated.
@@ -642,7 +603,7 @@ export class SkillFeedbackStore {
   }
 
   static async open(dataDir: string): Promise<SkillFeedbackStore> {
-    const { dataDir: resolvedDir, dbPath } = resolveSafeFeedbackPaths(dataDir);
+    const { dataDir: resolvedDir, dbPath } = resolveSafeFeedbackPaths(dataDir, 'botmux-feedback.sqlite');
     // Runtime-agnostic open: node:sqlite on Node, bun:sqlite on the compiled
     // binary (node:sqlite is absent under Bun). Same synchronous handle either way.
     const db = await openDatabaseSync(dbPath);

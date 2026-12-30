@@ -32,7 +32,7 @@ import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
 import { buildAuditedClaudeHooks } from '../hook-installer.js';
-import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult } from './types.js';
+import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult, WriteInputContext } from './types.js';
 import { createClaudeQueuedSubmitProbe } from '../../services/claude-queued-submit.js';
 import {
   CLAUDE_STRIPPED_INVISIBLE_RE,
@@ -1739,7 +1739,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // history, and records the command only once that is answered.
     startupCommandConfirmation: decideStartupSwitchConfirm,
 
-    async writeInput(pty, content) {
+    async writeInput(pty, content, context?: WriteInputContext) {
       // Backends with explicit bracketed paste (`TmuxPipeBackend` via explicit
       // ESC[200~ + `paste-buffer -r` + ESC[201~, and HERDR) send the complete
       // sanitized payload in one frame so embedded newlines and `@mention`
@@ -1855,12 +1855,17 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         const searchPath = currentPath ?? pty.claudeJsonlPath;
         if (!searchPath) return false;
         const queued = probeQueuedSubmit(searchPath);
+        const queueDequeueAtMs = probeQueuedSubmit.dequeueAtMs();
         if (queued === 'absorbed') return true;
         // The fan-out reads every recently written transcript, and a queue can
         // hold for many rechecks: past the first few, run it every sixth time.
+        // A dequeue can make the worker consider a definite local rejection, so
+        // never skip the full receipt search while that evidence is present.
         if (queued === 'queued') {
           queuedLooks += 1;
-          if (queuedLooks > 3 && queuedLooks % 6 !== 0) return { submitted: false, maybeQueued: true };
+          if (queuedLooks > 3 && queuedLooks % 6 !== 0 && queueDequeueAtMs === undefined) {
+            return { submitted: false, maybeQueued: true };
+          }
         }
         const matched = findJsonlAcrossProjectsRoot(searchPath, submitFullContent, {
           minMtimeMs: submitSearchMinMtime,
@@ -1871,7 +1876,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           candidateMatcher: submitPayloadMatches,
         });
         if (matched) return true;
-        return queued === 'queued' ? { submitted: false, maybeQueued: true } : false;
+        if (queued === 'queued' || queueDequeueAtMs !== undefined) {
+          return {
+            submitted: false,
+            ...(queued === 'queued' ? { maybeQueued: true } : {}),
+            ...(queueDequeueAtMs !== undefined ? { queueDequeueAtMs } : {}),
+          };
+        }
+        return false;
       };
       const unconfirmed = () => ({ ...buildResult(false), recheck });
       // Transport delimiters are not user input. Sanitizers can remove the
@@ -1917,6 +1929,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (!sendSubmit()) {
         return unconfirmed();
       }
+      // All payload writes and the FINAL submit key were accepted. Enters used
+      // for soft newlines above never reach this callback.
+      context?.onPasteAcknowledged?.();
 
       // Without a JSONL path we can't verify — trust the fixed delay and return.
       // Still surface any sessionId we observed via the pid resolver so the

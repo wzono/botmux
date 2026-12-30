@@ -4,6 +4,7 @@ import { BoundedSerialQueue } from './e2e-browser/load-queue.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import {
   closePageContextBounded,
+  DIRECT_START_LABEL,
   ensureMessengerVisionReady,
   isFeishuLoginUrl,
   isOnMessengerTarget,
@@ -603,6 +604,70 @@ describe('closed view recovery', () => {
   });
 });
 
+describe('reply wait vision budget', () => {
+  it('aborts a vision-only repo-card click at the shared reply deadline', async () => {
+    const anchor = 'e2e-vision-deadline-1234567890123';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const button = {
+      boundingBox: async () => null,
+      scrollIntoViewIfNeeded: async () => {},
+      click: async () => {},
+    };
+    const locator = (onVisible: () => boolean, count: number): any => ({
+      count: async () => count,
+      nth: () => ({ ...button, isVisible: async () => onVisible() }),
+      last: () => ({ scrollIntoViewIfNeeded: async () => {} }),
+    });
+    const page = {
+      locator: (selector: string) => {
+        if (selector !== 'body') throw new Error(`unexpected locator: ${selector}`);
+        return { innerText: async () => anchor };
+      },
+      getByText: (selector: unknown) => {
+        const directStart = selector === DIRECT_START_LABEL;
+        return locator(() => {
+          if (!directStart) return false;
+          // Once the vision fallback is reached, no reply budget remains. The
+          // abort timer must therefore fire immediately instead of letting the
+          // action's own planning cycle outlive the wait.
+          if (now > 45_000) now = 90_000;
+          return true;
+        }, directStart || typeof selector === 'string' ? 1 : 0);
+      },
+      viewportSize: () => ({ width: 1920, height: 1080 }),
+      mouse: { move: async () => {}, wheel: async () => {}, click: async () => {} },
+      waitForTimeout: async (ms: number) => { now += ms; },
+      isClosed: () => false,
+    } as any;
+    let signal: AbortSignal | undefined;
+    const agent = {
+      aiAct: vi.fn((_prompt: string, options?: { abortSignal?: AbortSignal }) => {
+        signal = options?.abortSignal;
+        return new Promise<never>((_, reject) => {
+          const fallback = setTimeout(() => reject(new Error('planning cycle limit')), 20);
+          signal?.addEventListener('abort', () => {
+            clearTimeout(fallback);
+            reject(signal.reason);
+          }, { once: true });
+        });
+      }),
+      recordToReport: vi.fn(async () => {}),
+    } as any;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const outcome = await waitForReplyLine(page, `ACK-${anchor} reply`, {
+      timeoutMs: 90_000,
+      agent,
+    }).then(() => 'resolved' as const, (error: unknown) => error);
+
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toContain('within 90000ms');
+    expect(agent.aiAct).toHaveBeenCalledOnce();
+    expect(signal?.aborted).toBe(true);
+  });
+});
+
 describe('topic navigation budgets', () => {
   const tag = 'e2e-dmthread-codex-2-1234567890123';
 
@@ -703,6 +768,56 @@ describe('topic navigation budgets', () => {
     expect(waitTimeouts[0]).toBe(10_000);
     expect(waitTimeouts[1]).toBe(4_000);
     expect(now).toBeLessThanOrEqual(20_000 + 100);
+  });
+
+  it('clamps the topic confirmation poll interval below a sub-three-second remaining budget', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance);
+    let reloaded = false;
+    let opened = false;
+    const topicTitle = {
+      box: { x: 220, y: 134, width: 330, height: 20 },
+      row: { x: 210, y: 128, width: 380, height: 48 },
+    };
+    const mainRoot = {
+      box: { x: 668, y: 112, width: 1190, height: 20 },
+      row: { x: 640, y: 90, width: 1240, height: 60 },
+    };
+    const header = { x: 680, y: 18, width: 34, height: 20 };
+    page.evaluate = vi.fn(async (fn: unknown) => {
+      if (typeof fn === 'function') return true;
+      const source = String(fn);
+      if (source.includes('data.includes(tag)')) {
+        if (!reloaded) return [];
+        return opened ? [topicTitle, mainRoot] : [topicTitle];
+      }
+      if (source.includes('labels.includes(text)')) return opened ? [header] : [];
+      return [];
+    });
+    page.goto = vi.fn(async () => {
+      reloaded = true;
+      // The late reload leaves 1.5s for click settle and 1.375s for the outer
+      // confirmation, exercising the real final-read path.
+      now = 117_125;
+    });
+    page.url = () => 'about:blank';
+    page.isClosed = () => false;
+    page.mouse.click = vi.fn(async () => { opened = true; });
+    agent.aiWaitFor = vi.fn(async (_prompt: string, opts?: { timeoutMs: number; checkIntervalMs: number }) => {
+      if (opts && opts.checkIntervalMs > opts.timeoutMs) {
+        throw new Error(`wrong config for waitFor: checkIntervalMs=${opts.checkIntervalMs}, timeoutMs=${opts.timeoutMs}`);
+      }
+    });
+
+    await expect(openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 120_000 }))
+      .resolves.toBeUndefined();
+    const options = agent.aiWaitFor.mock.calls[0][1];
+    expect(options.timeoutMs).toBeGreaterThan(0);
+    expect(options.timeoutMs).toBeLessThan(3_000);
+    expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
   });
 });
 
