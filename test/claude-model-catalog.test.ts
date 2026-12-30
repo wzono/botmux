@@ -455,6 +455,10 @@ describe('parseClaudeModelPicker', () => {
       },
     })).toEqual({
       models: ['agent-plan:0:doubao-seed-2-1-pro-260915', 'team-plan:62:gpt-6-2-sol'],
+      labels: new Map([
+        ['agent-plan:0:doubao-seed-2-1-pro-260915', 'Seed 2.1 Pro'],
+        ['team-plan:62:gpt-6-2-sol', '[apm] GPT-6.2 Sol'],
+      ]),
       replaceBuiltInOptions: true,
     });
   });
