@@ -18,15 +18,16 @@ import {
   botReadOnlyTurnDecision,
   freezeBotReadOnlySessionPolicy,
 } from '../src/core/bot-read-only-admission.js';
-import { resolveRoutingBotReadOnly, substituteRoutingReadOnly } from '../src/core/bot-read-only-routing.js';
+import { resolveRoutingBotReadOnly, substituteRoutingReadOnly, substituteTurnRestricted } from '../src/core/bot-read-only-routing.js';
 import {
   substituteReadOnlySessionAdmission,
   substituteReadOnlySupportReason,
 } from '../src/core/substitute-mode-policy.js';
 import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
+import { guestGuardSupport } from '../src/core/guest-guard/support.js';
 import {
   legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
 } from '../src/core/personal-substitute-session-lane.js';
 import { createSubstituteChatTrustResolver } from '../src/services/substitute-chat-trust.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -120,11 +121,11 @@ function dmMessage(
     text: '/bot 帮我查下状态',
     hasAttachments: false,
     createdAtMs: Date.now(),
-    ...(options.selfChat
+    ...(options.selfChat || (options.native && self)
       ? { ownerSelfChat: { chatId, peerOpenId: senderOpenId } }
       : {}),
-    ...(!options.native && senderOpenId !== OWNER
-      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: false, isExternal: false as const } }
+    ...(options.native || !self
+      ? { p2pPeer: { chatId, peerOpenId: senderOpenId, isOwnerSelfChat: self, isExternal: false as const } }
       : {}),
   };
 }
@@ -188,8 +189,6 @@ async function deliver(
     admissionDeps: {
       dedup: options.dedup ?? new PersonalSubstituteMessageDedupLedger(),
       isKnownOwnerEcho: () => false,
-      isPaused: () => false,
-      ownerSpokeAt: () => undefined,
     },
   });
   await deliver(message, context as any);
@@ -207,7 +206,9 @@ function loadAdmissionGate(options: {
   const scope: Record<string, unknown> = {
     botReadOnlyTurnDecision,
     botReadOnlySessionLaneMatches,
+    substituteTurnRestricted,
     substituteReadOnlySupportReason,
+    guestGuardSupport,
     substituteReadOnlySessionAdmission,
     resolveBotCodexRpcInput,
     resolveSubstituteChatTrust: trustResolver,
@@ -215,11 +216,12 @@ function loadAdmissionGate(options: {
     isPersonalSubstituteOwnerSender,
     personalSubstituteTrustAdmission,
     legacyPersonalSubstituteOwnerOnlyForScene,
-    personalSubstituteSessionLaneForReadOnly,
+    personalSubstituteSessionLaneForTurn,
     getBot,
     getStrictOwnerOpenId,
     config: { codexRpcInputDefault: false },
   };
+  scope.restrictedLaneUnsupportedReason = loadDaemonFunction('restrictedLaneUnsupportedReason', scope);
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
   const validateBare = loadDaemonFunction('validateBarePersonalSubstituteAdmission', scope);
@@ -279,7 +281,6 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     const { ctx } = await deliver(
       dmMessage(OWNER, { native: true, selfChat: true }),
       { nativeP2p: true, self: { openId: OWNER } },
-      { chatScope: 'allowlist', chats: ['oc_owner_self'] },
     );
     expect(ctx.personalSubstituteSessionLane).toBe('owner');
     expect(ctx.botReadOnly).toMatchObject({ readOnly: false, lane: 'unrestricted' });
@@ -472,7 +473,7 @@ describe('session birth freezes personal lanes consistently with daemon admissio
         handleNewTopic: async (_data, ctx) => {
           // The incident shape: lane lives on the trigger, not the bare-command field.
           expect(ctx.botReadOnly).toBeUndefined();
-          expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+          expect(ctx.personalSubstituteSessionLane).toBe('unrestricted');
           expect(ctx.substituteTrigger.personalSubstitute).toBe(true);
           expect(ctx.substituteTrigger.sessionLane).toBe('unrestricted');
           expect(ctx.substituteTrigger.readOnly).toBeUndefined();
