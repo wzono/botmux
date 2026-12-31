@@ -91,7 +91,7 @@ function findEntries(entries: unknown, id: string, parentEnabled = true): Array<
   });
 }
 
-export function parseDshModels(stdout: string, dshHome: string): string[] {
+export function parseDshModels(stdout: string, dshHome: string, onLabel?: (slug: string, name: string) => void): string[] {
   const entries = readConfigYaml(stdout, '--dump-config');
   // Catalog discovery only needs the provider route. Effort is an SDK
   // initialize concern: validating it here would turn a dynamic/non-literal
@@ -103,9 +103,15 @@ export function parseDshModels(stdout: string, dshHome: string): string[] {
   if (!isRecord(plugin) || !isRecord(plugin.providers)) return [];
   const provider = plugin.providers[selection.provider];
   if (!isRecord(provider) || !Array.isArray(provider.models)) return [];
-  const ids = provider.models.flatMap(model =>
-    isRecord(model) && typeof model.id === 'string' && model.id.trim() ? [model.id.trim()] : []);
-  return [...new Set(ids)];
+  const ids = new Set<string>();
+  for (const model of provider.models) {
+    if (!isRecord(model) || typeof model.id !== 'string') continue;
+    const id = model.id.trim();
+    if (!id || ids.has(id)) continue;
+    ids.add(id);
+    if (typeof model.name === 'string') onLabel?.(id, model.name);
+  }
+  return [...ids];
 }
 
 /** Resolve the SDK model through DSH's own composition, using the launch context verbatim. */
