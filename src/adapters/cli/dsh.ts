@@ -130,9 +130,9 @@ export function createDshAdapter(pathOverride?: string): CliAdapter {
       // `dsh` installed only via .bashrc/.zshrc must be found here too, or the
       // probe ENOENTs and silently falls back to the two built-in models.
       const bin = cachedDshBin ??= resolveCommandEntry(rawDshBin);
-      // Only expose IDs. The composed profile may also contain credentials.
+      // Only expose IDs and literal model names from the selected provider.
       return detectModelsViaExec(bin, ['--profile', profile, '--dump-config'],
-        stdout => parseDshModels(stdout, home), env);
+        stdout => parseDshModels(stdout, home, options?.onModelLabel), env);
     },
   };
 }
