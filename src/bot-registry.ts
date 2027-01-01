@@ -2752,6 +2752,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterUsage?: boolean;
   /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
   replyFooterTokens?: boolean;
+  /** Display 5h/7d account quota in reply footers as remaining percentage (`100 - used`) instead of used percentage. Default off; display only. */
+  replyFooterQuotaRemaining?: boolean;
+  /** Append compact reset countdowns (e.g. `(4h17m)`) beside 5h/7d account quota in reply footers when reset timestamps are available. Default off; display only. */
+  replyFooterQuotaReset?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
   replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;
@@ -3488,6 +3492,25 @@ export function formatLarkError(v: any): string | null {
   if (typeof code === 'number') parts.push(`code=${code}`);
   if (typeof msg === 'string' && msg) parts.push(`"${msg}"`);
   if (logId) parts.push(`log_id=${logId}`);
+  const headers = v.response?.headers;
+  const readHeader = (name: string): string | undefined => {
+    const value = typeof headers?.get === 'function'
+      ? headers.get(name)
+      : headers && Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+    return typeof value === 'string' ? value : undefined;
+  };
+  const lscCode = readHeader('x-lsc-code');
+  if (lscCode && /^\d{1,9}$/.test(lscCode)) parts.push(`x_lsc_code=${lscCode}`);
+  const decision = readHeader('x-lsc-decision');
+  const decisionCode = decision?.match(/(?:^|[\s,{])"?code"?\s*[:=]\s*"?(\d{1,9})(?=["\s,}]|$)/)?.[1];
+  if (decisionCode) parts.push(`lsc_decision_code=${decisionCode}`);
+  if (httpStatus === 403 && decisionCode === '210001' && /Risk control blocked/i.test(decision ?? '')) {
+    parts.push('risk_control=blocked');
+  }
+  const traceId = readHeader('x-tt-logid');
+  if (traceId && /^[a-f\d-]{16,128}$/i.test(traceId)) {
+    parts.push(`trace_id=${traceId.slice(0, 8)}…${traceId.slice(-4)}`);
+  }
   // Without an HTTP response, the transport code/message is the only useful
   // signal. Keep it while still excluding config, headers, and stack.
   if (httpStatus == null && typeof code !== 'number') {
